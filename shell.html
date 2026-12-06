@@ -1,0 +1,2214 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>EUROPA UNDER PRESSURE — FINAL CUT (5 Exatons + Black Hole + Hawking)</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #02040a; color: #dbeafe;
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    user-select: none;
+  }
+  canvas { width: 100vw; height: 100vh; display: block; cursor: crosshair; }
+  #hud {
+    position: fixed; top: 14px; left: 14px; z-index: 10;
+    background: rgba(4, 10, 22, 0.72);
+    border: 1px solid rgba(96, 165, 250, 0.32);
+    backdrop-filter: blur(6px);
+    padding: 10px 14px; border-radius: 6px;
+    font-size: 12px; line-height: 1.55; pointer-events: none;
+    min-width: 300px;
+  }
+  #hud .title {
+    color: #38bdf8; font-weight: 700; letter-spacing: 0.06em;
+    margin-bottom: 4px; font-size: 12.5px;
+  }
+  #hud .val { color: #f8fafc; font-weight: 600; }
+  #hud .dim { color: #7dd3fc; opacity: 0.78; }
+  #hud .hot { color: #fbbf24; font-weight: 700; }
+  #controls {
+    position: fixed; bottom: 14px; right: 14px; z-index: 10;
+    background: rgba(4, 10, 22, 0.72);
+    border: 1px solid rgba(96, 165, 250, 0.28);
+    padding: 9px 13px; border-radius: 6px;
+    font-size: 11.5px; line-height: 1.55; color: #94a3b8;
+    pointer-events: none;
+  }
+  #controls b { color: #e2e8f0; }
+  #err {
+    position: fixed; inset: 0; display: none; z-index: 99;
+    background: rgba(2, 6, 16, 0.96);
+    align-items: center; justify-content: center; padding: 28px;
+  }
+  #err .box {
+    max-width: 680px; border: 1px solid #ef4444; border-radius: 8px;
+    padding: 20px 24px; background: #0b1120; line-height: 1.6;
+  }
+  #err h2 { color: #f87171; margin-bottom: 10px; font-size: 16px; }
+  #err pre {
+    margin-top: 10px; padding: 10px 12px; background: #020617;
+    border-radius: 6px; color: #38bdf8; overflow-x: auto; font-size: 12px;
+  }
+</style>
+</head>
+<body>
+<canvas id="gpu-canvas"></canvas>
+
+<div id="hud">
+  <div class="title" id="h-mode">EUROPA</div>
+  <div>FPS: <span class="val" id="h-fps">--</span> &nbsp;|&nbsp; OCEAN: <span class="val" id="h-ocn-pct">100%</span> &nbsp;|&nbsp; ALT: <span class="val" id="h-alt">--</span></div>
+  <div id="h-sub" style="display:none;color:#ffb464;margin-top:2px;"></div>
+</div>
+
+<div id="controls">
+  <b>LMB</b> Fracture &nbsp;&middot;&nbsp; <b>F</b> Vortex &nbsp;&middot;&nbsp; <b>G</b> 5 Exatons &nbsp;&middot;&nbsp; <b>B</b> Black Hole &nbsp;&middot;&nbsp; <b>H</b> Hawking 10<sup>44</sup>x<br/>
+  <b>X</b> Shockwave &nbsp;&middot;&nbsp; <b>C</b> Clusters &nbsp;&middot;&nbsp; <b>RMB / Wheel</b> Camera &nbsp;&middot;&nbsp; <b>U</b> Hide UI &nbsp;&middot;&nbsp; <b>R</b> Reset
+</div>
+
+<div id="err">
+  <div class="box">
+    <h2>WebGPU / Runtime Error</h2>
+    <div id="err-msg"></div>
+    <pre id="err-hint">google-chrome-stable --user-data-dir=/tmp/chrome-webgpu --enable-unsafe-webgpu --enable-features=Vulkan,VulkanFromANGLE --use-angle=vulkan http://localhost:8080/europa_final.html</pre>
+  </div>
+</div>
+
+<script>
+const NUM_PARTICLES = 98304;
+const INIT_OCEAN_MASS = 1000000;
+const NUM_SHARDS      = 100096;
+const SHARD_GRID_DIM  = 32;
+const SHARD_GRID_TOT  = 32768;
+
+const WGSL_PLANET = /* wgsl */`
+struct Uniforms {
+  cam_hi_alt : vec4<f32>,
+  cam_lo_r   : vec4<f32>,
+  cam_fwd    : vec4<f32>,
+  cam_right  : vec4<f32>,
+  cam_up     : vec4<f32>,
+  u_meta     : vec4<f32>,
+  sim_ctrl   : vec4<f32>,
+  shard_ctrl : vec4<f32>,
+  burst_info : vec4<f32>,
+  bh_ctrl    : vec4<f32>,
+  fx_ctrl    : vec4<f32>,
+};
+
+struct SimState {
+  mass_units : i32,
+  r_live     : f32,
+  pressure   : f32,
+  vortex_on  : f32,
+  vortex_dir : vec4<f32>, // xyz = unit dir on ocean sphere, w = focus_dist
+};
+
+@group(0) @binding(0) var<uniform> u : Uniforms;
+@group(0) @binding(1) var<storage, read> brick_grid : array<u32>;
+@group(0) @binding(2) var<storage, read> brick_pool : array<u32>;
+@group(0) @binding(3) var<storage, read> craters    : array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> sim_state  : SimState;
+
+const WORLD_HALF : f32 = 1.12;
+const WORLD_SPAN : f32 = 2.24;
+const SDF_BAND   : f32 = 0.24;
+const INV_127    : f32 = 0.0078740157;
+const R_CORE     : f32 = 0.52;
+const Z_NEAR     : f32 = 0.00005;
+
+struct VSOut {
+  @builtin(position) pos : vec4<f32>,
+  @location(0) uv : vec2<f32>,
+};
+
+struct FSOut {
+  @location(0) color : vec4<f32>,
+  @builtin(frag_depth) depth : f32,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid : u32) -> VSOut {
+  var p = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>( 3.0, -1.0),
+    vec2<f32>(-1.0,  3.0)
+  );
+  var out : VSOut;
+  out.pos = vec4<f32>(p[vid], 0.0, 1.0);
+  out.uv  = p[vid];
+  return out;
+}
+
+fn part1by2(n_in : u32) -> u32 {
+  var n = n_in & 0x000003ffu;
+  n = (n ^ (n << 16u)) & 0xff0000ffu;
+  n = (n ^ (n <<  8u)) & 0x0300f00fu;
+  n = (n ^ (n <<  4u)) & 0x030c30c3u;
+  n = (n ^ (n <<  2u)) & 0x09249249u;
+  return n;
+}
+
+fn morton3(x : u32, y : u32, z : u32) -> u32 {
+  return (part1by2(z) << 2u) | (part1by2(y) << 1u) | part1by2(x);
+}
+
+fn read_brick_id(m : u32) -> u32 {
+  let w = brick_grid[m >> 1u];
+  return (w >> ((m & 1u) << 4u)) & 0xFFFFu;
+}
+
+fn read_voxel_sdf(brick_id : u32, vx : u32, vy : u32, vz : u32) -> f32 {
+  let byte_idx = (brick_id << 9u) | (vz << 6u) | (vy << 3u) | vx;
+  let word = brick_pool[byte_idx >> 2u];
+  let shift = (byte_idx & 3u) << 3u;
+  let s8 = extractBits(i32(word), shift, 8u);
+  return f32(s8) * (SDF_BAND * INV_127);
+}
+
+fn sample_macro_sdf(p : vec3<f32>) -> f32 {
+  let g = (p + vec3<f32>(WORLD_HALF)) * (16.0 / WORLD_SPAN);
+  let b = vec3<i32>(floor(g));
+  if (any(b < vec3<i32>(0)) || any(b > vec3<i32>(15))) {
+    return length(p) - 1.0;
+  }
+  let m = morton3(u32(b.x), u32(b.y), u32(b.z));
+  let id = read_brick_id(m);
+  if (id == 0xFFFFu) { return max(0.035, length(p) - 0.99); }
+  if (id == 0xFFFEu) { return -SDF_BAND * 0.9; }
+
+  let f = clamp((g - vec3<f32>(b)) * 6.0 + vec3<f32>(0.5), vec3<f32>(0.5), vec3<f32>(6.499));
+  let i0 = vec3<u32>(floor(f));
+  let fr = f - vec3<f32>(i0);
+
+  let c000 = read_voxel_sdf(id, i0.x,      i0.y,      i0.z);
+  let c100 = read_voxel_sdf(id, i0.x + 1u, i0.y,      i0.z);
+  let c010 = read_voxel_sdf(id, i0.x,      i0.y + 1u, i0.z);
+  let c110 = read_voxel_sdf(id, i0.x + 1u, i0.y + 1u, i0.z);
+  let c001 = read_voxel_sdf(id, i0.x,      i0.y,      i0.z + 1u);
+  let c101 = read_voxel_sdf(id, i0.x + 1u, i0.y,      i0.z + 1u);
+  let c011 = read_voxel_sdf(id, i0.x,      i0.y + 1u, i0.z + 1u);
+  let c111 = read_voxel_sdf(id, i0.x + 1u, i0.y + 1u, i0.z + 1u);
+
+  let c00 = mix(c000, c100, fr.x);
+  let c10 = mix(c010, c110, fr.x);
+  let c01 = mix(c001, c101, fr.x);
+  let c11 = mix(c011, c111, fr.x);
+  return mix(mix(c00, c10, fr.y), mix(c01, c11, fr.y), fr.z);
+}
+
+fn gyroid(p : vec3<f32>) -> f32 {
+  return dot(sin(p), cos(p.yzx));
+}
+
+fn micro_ice_detail(p : vec3<f32>, dist_cam : f32) -> f32 {
+  var d : f32 = 0.0;
+  let w1 = smoothstep(1.3, 0.16, dist_cam);
+  if (w1 > 0.001) {
+    let g1 = gyroid(p * 38.0);
+    d += w1 * (abs(g1) * 0.0028 - 0.0014);
+  }
+  let w2 = smoothstep(0.38, 0.03, dist_cam);
+  if (w2 > 0.001) {
+    let warp = vec3<f32>(gyroid(p * 75.0), gyroid(p * 75.0 + vec3<f32>(2.1)), gyroid(p * 75.0 + vec3<f32>(4.3)));
+    let g2 = gyroid(p * 110.0 + warp * 0.45);
+    let crack = 1.0 - smoothstep(0.0, 0.22, abs(g2));
+    d += w2 * (g2 * 0.00085 - crack * 0.0013);
+  }
+  let w3 = smoothstep(0.08, 0.004, dist_cam);
+  if (w3 > 0.001) {
+    d += w3 * (gyroid(p * 420.0) * 0.00018 + gyroid(p * 1300.0) * 0.00005);
+  }
+  return d;
+}
+
+fn map_ice(p : vec3<f32>, dist_cam : f32) -> f32 {
+  let dm = sample_macro_sdf(p);
+  if (dm > 0.018) { return dm; }
+  return dm + micro_ice_detail(p, dist_cam);
+}
+
+fn calc_ice_normal(p : vec3<f32>, dist_cam : f32) -> vec3<f32> {
+  let eps = max(0.00015, dist_cam * 0.0018);
+  let e = vec2<f32>(eps, -eps);
+  let g = (
+    e.xyy * map_ice(p + e.xyy, dist_cam) +
+    e.yyx * map_ice(p + e.yyx, dist_cam) +
+    e.yxy * map_ice(p + e.yxy, dist_cam) +
+    e.xxx * map_ice(p + e.xxx, dist_cam)
+  );
+  if (dot(g, g) < 1e-12) { return normalize(p); }
+  return normalize(g);
+}
+
+fn hash13(p : vec3<f32>) -> f32 {
+  var q = fract(p * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+
+fn internal_ice_pom(p : vec3<f32>, rd : vec3<f32>, n : vec3<f32>, dist_cam : f32) -> vec3<f32> {
+  let pom_weight = smoothstep(2.2, 0.35, dist_cam);
+  if (pom_weight < 0.01) {
+    return vec3<f32>(0.02, 0.16, 0.28);
+  }
+  let refr = refract(rd, n, 1.0 / 1.31);
+  let scale = mix(18.0, 260.0, smoothstep(0.45, 0.012, dist_cam));
+  let step_len = mix(0.007, 0.00065, smoothstep(0.45, 0.012, dist_cam));
+  let jitter = hash13(p * 400.0) * 0.55;
+
+  var accum = vec3<f32>(0.0);
+  var transmittance : f32 = 1.0;
+  let absorb = vec3<f32>(3.4, 1.15, 0.42);
+
+  for (var i : i32 = 1; i <= 5; i = i + 1) {
+    let depth = (f32(i) - jitter) * step_len;
+    let sp = p + refr * depth;
+    let g_a = gyroid(sp * scale);
+    let g_b = gyroid(sp * (scale * 2.15) + vec3<f32>(1.7, 3.2, 0.9));
+
+    let fissure = 1.0 - smoothstep(0.0, 0.15, abs(g_a + g_b * 0.35));
+    let bubble  = smoothstep(1.18, 1.42, gyroid(sp * (scale * 3.7)));
+
+    let beer = exp(-absorb * (f32(i) * 0.36));
+    let layer_col = vec3<f32>(0.78, 0.94, 1.0) * fissure * 0.52
+                  + vec3<f32>(0.90, 0.97, 1.0) * bubble  * 0.32;
+    accum += layer_col * beer * transmittance;
+    transmittance *= (1.0 - fissure * 0.24);
+  }
+  return accum * pom_weight;
+}
+
+// =========================================================================
+// 3D Spherical Fourier Ocean (6 directional waves, k^-1.5 falloff) + Whirlpools!
+// =========================================================================
+fn ocean_displacement(dir : vec3<f32>, dist_cam : f32) -> vec2<f32> {
+  // Returns vec2(height_offset, foam_factor)
+  let tm = u.cam_fwd.w;
+  let atten = smoothstep(4.5, 0.4, dist_cam);
+
+  // 6 3D wave vectors on S^2 (no UV seams, no polar pinching)
+  let k1 = vec3<f32>( 28.0,  19.0, -22.0);
+  let k2 = vec3<f32>(-34.0,  26.0,  17.0);
+  let k3 = vec3<f32>( 15.0, -42.0,  31.0);
+  let k4 = vec3<f32>(-58.0, -24.0,  49.0);
+  let k5 = vec3<f32>( 72.0,  51.0, -39.0);
+  let k6 = vec3<f32>(-96.0,  64.0,  82.0);
+
+  var h : f32 = 0.0;
+  var s : f32;
+  s = sin(dot(k1, dir) - 5.8 * tm);       h += 0.0042 * sign(s) * pow(abs(s), 0.78);
+  s = sin(dot(k2, dir) - 6.7 * tm + 1.1); h += 0.0031 * sign(s) * pow(abs(s), 0.78);
+  s = sin(dot(k3, dir) - 7.4 * tm + 2.4); h += 0.0022 * sign(s) * pow(abs(s), 0.80);
+  if (atten > 0.01) {
+    h += atten * (
+      0.0011 * sin(dot(k4, dir) - 8.9 * tm + 0.7) +
+      0.0007 * sin(dot(k5, dir) - 9.8 * tm + 2.1) +
+      0.0004 * sin(dot(k6, dir) - 11.4 * tm + 3.5)
+    );
+  }
+
+  var foam : f32 = 0.0;
+
+  // Subtle Lorentzian crater suction dimples at recent breaches
+  let n_crat = min(u32(u.u_meta.x), 8u);
+  for (var i : u32 = 0u; i < n_crat; i = i + 1u) {
+    let cdir = normalize(craters[i].xyz);
+    let d_ang = length(dir - cdir);
+    let lorentz = -0.018 / (d_ang * d_ang * 95.0 + 0.06);
+    let ripple  = sin(d_ang * 90.0 - tm * 7.0) * exp(-d_ang * 10.0) * 0.0028;
+    h += lorentz + ripple;
+    foam += exp(-d_ang * 22.0) * 0.32;
+  }
+
+  // "Mexican Hat" Tidal Bulge + Swirling Lorentzian Throat when F (Vortex) is held!
+  if (sim_state.vortex_on > 0.5) {
+    let vdir = normalize(sim_state.vortex_dir.xyz);
+    let d_ang = length(dir - vdir);
+    let bulge  =  0.048 * exp(-(d_ang * d_ang) / 0.028);
+    let throat = -0.095 / (d_ang * d_ang * 140.0 + 0.025);
+    let spiral = sin(atan2(dir.y - vdir.y, dir.x - vdir.x) * 3.0 + 1.8 / (d_ang + 0.05) - tm * 9.0);
+    h += bulge + throat + spiral * exp(-d_ang * 11.0) * 0.006;
+    let ring_slope = exp(-pow((d_ang - 0.09) * 16.0, 2.0));
+    foam += ring_slope * 0.85 + exp(-d_ang * 32.0) * 0.5;
+  }
+
+  return vec2<f32>(h, clamp(foam, 0.0, 1.0));
+}
+
+fn map_ocean_sdf(p : vec3<f32>, dist_cam : f32) -> vec2<f32> {
+  let r = length(p);
+  let dir = p / max(r, 0.0001);
+  let disp = ocean_displacement(dir, dist_cam);
+  return vec2<f32>(r - (sim_state.r_live + disp.x), disp.y);
+}
+
+fn calc_ocean_normal(p : vec3<f32>, dist_cam : f32) -> vec3<f32> {
+  let eps = max(0.0006, dist_cam * 0.0025);
+  let e = vec2<f32>(eps, -eps);
+  return normalize(
+    e.xyy * map_ocean_sdf(p + e.xyy, dist_cam).x +
+    e.yyx * map_ocean_sdf(p + e.yyx, dist_cam).x +
+    e.yxy * map_ocean_sdf(p + e.yxy, dist_cam).x +
+    e.xxx * map_ocean_sdf(p + e.xxx, dist_cam).x
+  );
+}
+
+fn starfield(rd : vec3<f32>) -> vec3<f32> {
+  let cell = floor(rd * 260.0);
+  var h = bitcast<u32>(i32(cell.x) * 374761393 + i32(cell.y) * 668265263 + i32(cell.z) * 1442695041);
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  h = h ^ (h >> 16u);
+  let v = f32(h & 0xFFFFu) / 65535.0;
+  let star = smoothstep(0.9965, 1.0, v);
+  return vec3<f32>(0.82, 0.90, 1.0) * star * 1.4;
+}
+
+@fragment
+fn fs_main(in : VSOut) -> FSOut {
+  let ro = u.cam_hi_alt.xyz + u.cam_lo_r.xyz;
+  let rd = normalize(
+    u.cam_fwd.xyz +
+    u.cam_right.xyz * (in.uv.x * u.cam_right.w * u.cam_up.w) +
+    u.cam_up.xyz    * (in.uv.y * u.cam_up.w)
+  );
+  let sun_dir = normalize(vec3<f32>(0.68, 0.45, 0.58));
+
+  let bh_on  = u.bh_ctrl.x;
+  let r_s    = u.bh_ctrl.y;
+  let hawk_f = u.bh_ctrl.z;
+  let shat_f = u.bh_ctrl.w;
+
+  let b = dot(ro, rd);
+  let closest_pt = ro + rd * max(0.0, -b);
+  let closest_r = length(closest_pt);
+
+  // Relativistic gravitational lensing of background starfield (Einstein ring)
+  var rd_bg = rd;
+  if (bh_on > 0.01 && r_s > 0.005 && b < 0.0) {
+    let defl = (2.2 * r_s) / max(closest_r, r_s * 1.15);
+    let to_c = -closest_pt / max(closest_r, 0.0001);
+    rd_bg = normalize(rd + to_c * clamp(defl * bh_on, 0.0, 1.65));
+  }
+
+  var col = starfield(rd_bg);
+  var out_depth : f32 = 0.0;
+
+  let halo_fade = smoothstep(1.24, 1.00, closest_r);
+  let halo = exp(-max(0.0, closest_r - 1.0) * 16.0) * halo_fade * 0.34 * (1.0 - bh_on * 0.7);
+
+  let core_dead = u.fx_ctrl.x > 0.5;
+  let shat_wave = u.fx_ctrl.y;
+
+  // Core intersection: Rocky Core (R_CORE = 0.52) if intact, or Black Hole Shadow if BH active
+  var t_core : f32 = 1e9;
+  if (bh_on > 0.5) {
+    let r_bh = max(0.015, r_s * 1.38);
+    let disc_bh = b * b - (dot(ro, ro) - r_bh * r_bh);
+    if (disc_bh > 0.0) {
+      let t0 = -b - sqrt(disc_bh);
+      if (t0 > 0.0) { t_core = t0; }
+    }
+  } else if (!core_dead) {
+    let disc_core = b * b - (dot(ro, ro) - R_CORE * R_CORE);
+    if (disc_core > 0.0) {
+      let t0 = -b - sqrt(disc_core);
+      if (t0 > 0.0) { t_core = t0; }
+    }
+  }
+
+  // Ocean Shell intersection [r_live - 0.085 .. r_live + 0.055] -> 14-step shell march for 3D whirlpools!
+  let r_live = sim_state.r_live;
+  let r_ocn_outer = r_live + 0.055;
+  let c_ocn = dot(ro, ro) - (r_ocn_outer * r_ocn_outer);
+  let disc_ocn = b * b - c_ocn;
+  var t_ocn : f32 = 1e9;
+  var hit_ocn = false;
+  var ocn_p = vec3<f32>(0.0);
+  var ocn_foam : f32 = 0.0;
+
+  if (disc_ocn > 0.0 && !core_dead && r_live > R_CORE + 0.008) {
+    let t_ocn_near = max(0.0, -b - sqrt(disc_ocn));
+    let t_ocn_far  = min(-b + sqrt(disc_ocn), t_core);
+    var to = t_ocn_near;
+    for (var it : i32 = 0; it < 14; it = it + 1) {
+      if (to >= t_ocn_far) { break; }
+      let po = ro + rd * to;
+      let res = map_ocean_sdf(po, to);
+      if (res.x < 0.0005) {
+        hit_ocn = true;
+        t_ocn = to;
+        ocn_p = po;
+        ocn_foam = res.y;
+        break;
+      }
+      to += max(0.0005, res.x * 0.62);
+    }
+  }
+
+  // Ice Crust Bounding Sphere intersection (R = 1.05)
+  let c_ice = dot(ro, ro) - (1.05 * 1.05);
+  let disc_ice = b * b - c_ice;
+  var hit_ice = false;
+  var t_ice : f32 = 1e9;
+  var hit_p = vec3<f32>(0.0);
+
+  let t_solid_limit = min(t_ocn, t_core);
+  if (disc_ice > 0.0) {
+    let t_near = max(0.0, -b - sqrt(disc_ice));
+    let t_far  = min(-b + sqrt(disc_ice), t_solid_limit + 0.002);
+    var t = t_near;
+
+    for (var it : i32 = 0; it < 128; it = it + 1) {
+      if (t >= t_far) { break; }
+      let p = ro + rd * t;
+      let d = map_ice(p, t);
+      let eps = max(0.00008, t * 0.0009);
+      if (d < eps) {
+        hit_ice = true;
+        t_ice = t;
+        hit_p = p;
+        break;
+      }
+      t += max(eps * 0.9, d * 0.62);
+    }
+  }
+
+  if (hit_ice && t_ice <= t_solid_limit) {
+    // === EUROPA ICE CRUST ===
+    let n = calc_ice_normal(hit_p, t_ice);
+    let ndl = max(dot(n, sun_dir), 0.0);
+    let fresnel = pow(1.0 - max(dot(n, -rd), 0.0), 4.0);
+
+    var frost : f32 = 0.0;
+    if (t_ice < 1.2) {
+      let ceps = max(0.00035, t_ice * 0.004);
+      let d0 = map_ice(hit_p, t_ice);
+      let lap = (
+        map_ice(hit_p + vec3<f32>( ceps, 0.0, 0.0), t_ice) +
+        map_ice(hit_p + vec3<f32>(-ceps, 0.0, 0.0), t_ice) +
+        map_ice(hit_p + vec3<f32>( 0.0, ceps, 0.0), t_ice) +
+        map_ice(hit_p + vec3<f32>( 0.0,-ceps, 0.0), t_ice) +
+        map_ice(hit_p + vec3<f32>( 0.0, 0.0, ceps), t_ice) +
+        map_ice(hit_p + vec3<f32>( 0.0, 0.0,-ceps), t_ice) - 6.0 * d0
+      ) / ceps;
+      frost = clamp(abs(lap) * 0.85, 0.0, 1.0);
+    }
+
+    let sss = clamp(map_ice(hit_p + sun_dir * 0.035, t_ice) / 0.035, 0.0, 1.0);
+    let pom_col = internal_ice_pom(hit_p, rd, n, t_ice);
+
+    let r_surf = length(hit_p);
+    let linea_stain = smoothstep(0.996, 0.978, r_surf);
+    let base_ice = mix(vec3<f32>(0.76, 0.89, 0.98), vec3<f32>(0.54, 0.41, 0.36), linea_stain * 0.42);
+    let deep_tint = vec3<f32>(0.04, 0.34, 0.56);
+
+    // Inner-cavity shading + warm core bounce light when ocean drains!
+    let inner_ao = smoothstep(0.84, 0.99, r_surf);
+    let core_glow = max(0.0, dot(n, -normalize(hit_p))) * (1.0 - inner_ao) * 0.35;
+
+    let diffuse = base_ice * (0.12 + 0.88 * ndl) * (0.45 + 0.55 * inner_ao)
+                + deep_tint * sss * 0.42
+                + vec3<f32>(0.95, 0.42, 0.14) * core_glow;
+    let half_v = normalize(sun_dir - rd);
+    let spec = pow(max(dot(n, half_v), 0.0), 96.0) * (1.0 - frost * 0.7);
+
+    col = diffuse + pom_col * (0.25 + 0.75 * ndl)
+        + vec3<f32>(0.88, 0.96, 1.0) * (frost * 0.38 * (0.25 + 0.75 * ndl))
+        + vec3<f32>(0.65, 0.90, 1.0) * (fresnel * 0.45 + spec * 0.75);
+
+    let z_view = dot(hit_p - ro, u.cam_fwd.xyz);
+    out_depth = clamp(Z_NEAR / max(z_view, Z_NEAR), 0.000001, 0.999999);
+  } else if (hit_ocn && t_ocn <= t_core) {
+    // === 3D FOURIER OCEAN WITH REAL WHIRLPOOLS ===
+    let n = calc_ocean_normal(ocn_p, t_ocn);
+    let ndl = max(dot(n, sun_dir), 0.0);
+    let fresnel = pow(1.0 - max(dot(n, -rd), 0.0), 4.0);
+    let half_v = normalize(sun_dir - rd);
+    let spec = pow(max(dot(n, half_v), 0.0), 140.0);
+
+    // Cavity depth shadow under hollow ice shell + core thermal tint when shallow
+    let shallow = 1.0 - clamp((r_live - R_CORE) / (0.935 - R_CORE), 0.0, 1.0);
+    let deep_ocean = mix(vec3<f32>(0.01, 0.16, 0.42), vec3<f32>(0.02, 0.32, 0.48), shallow) * (0.22 + 0.78 * ndl);
+    let bio_cyan   = vec3<f32>(0.06, 0.65, 0.92) * (fresnel * 0.72 + 0.18);
+    let foam_col   = vec3<f32>(0.86, 0.96, 1.0) * ocn_foam * (0.45 + 0.55 * ndl);
+
+    col = deep_ocean + bio_cyan + foam_col + vec3<f32>(0.88, 0.97, 1.0) * spec * 1.15;
+
+    let z_view = dot(ocn_p - ro, u.cam_fwd.xyz);
+    out_depth = clamp(Z_NEAR / max(z_view, Z_NEAR), 0.000001, 0.999999);
+  } else if (t_core < 1e8) {
+    let cp = ro + rd * t_core;
+    if (bh_on > 0.5) {
+      // === EVENT HORIZON SHADOW ===
+      col = vec3<f32>(0.0, 0.0, 0.0);
+    } else {
+      // === EXPOSED ROCKY / MOLTEN CORE ===
+      let cn = normalize(cp);
+      let crack = smoothstep(0.25, 0.0, abs(gyroid(cp * 18.0)));
+      let ndl = max(dot(cn, sun_dir), 0.0);
+      col = vec3<f32>(0.24, 0.14, 0.11) * (0.2 + 0.8 * ndl)
+          + vec3<f32>(1.3, 0.38, 0.05) * crack;
+    }
+    let z_view = dot(cp - ro, u.cam_fwd.xyz);
+    out_depth = clamp(Z_NEAR / max(z_view, Z_NEAR), 0.000001, 0.999999);
+  } else {
+    col += vec3<f32>(0.22, 0.58, 0.95) * halo;
+  }
+
+  // === TRUE GEODESIC BLACK HOLE (GARGANTUA) + DOPPLER BEAMING + SPECTRAL PRISM ===
+  if (bh_on > 0.01 && r_s > 0.005) {
+    let dn = normalize(vec3<f32>(0.16, 0.95, 0.25));
+    let tm = u.cam_fwd.w;
+    let t_stop = min(t_ice, t_ocn);
+
+    var gp = ro;
+    var gd = rd;
+    var bh_accum = vec3<f32>(0.0);
+    var swallowed = false;
+    var min_r = 1e9;
+    let h_ang = cross(ro, rd);
+    let h2 = dot(h_ang, h_ang);
+
+    let c_grav = dot(ro, ro) - 6.76;
+    let disc_g = b * b - c_grav;
+    var marched = 0.0;
+    if (disc_g > 0.0) {
+      let t_entry = max(0.0, -b - sqrt(disc_g));
+      if (t_entry < t_stop) {
+        gp = ro + rd * t_entry;
+        marched = t_entry;
+        for (var st : i32 = 0; st < 32; st = st + 1) {
+          let r_cur = length(gp);
+          min_r = min(min_r, r_cur);
+          if (r_cur < r_s * 1.05) {
+            swallowed = true;
+            break;
+          }
+          if (marched > t_stop || (r_cur > 2.75 && dot(gp, gd) > 0.0)) {
+            break;
+          }
+
+          let step_sz = clamp(r_cur * 0.16, 0.018, 0.22);
+          let r5 = max(r_cur * r_cur * r_cur * r_cur * r_cur, 0.0005);
+          let bend = -1.55 * r_s * bh_on * h2 * gp / r5;
+          let gd_next = normalize(gd + bend * step_sz);
+          let gp_next = gp + gd_next * step_sz;
+
+          let y0 = dot(gp, dn);
+          let y1 = dot(gp_next, dn);
+          if (y0 * y1 <= 0.0) {
+            let frac = abs(y0) / max(abs(y0) + abs(y1), 1e-5);
+            let dp = mix(gp, gp_next, frac);
+            let dr = length(dp);
+            if (dr > r_s * 1.48 && dr < r_s * 5.6) {
+              let omega = 3.8 / pow(max(dr / r_s, 1.0), 1.35);
+              let tangent = normalize(cross(dn, dp));
+              let ax_u = normalize(cross(dn, vec3<f32>(0.0, 0.0, 1.0)));
+              let ax_v = cross(dn, ax_u);
+              let ang = atan2(dot(dp, ax_v), dot(dp, ax_u)) + tm * omega;
+
+              let spiral1 = sin(ang * 3.0 + dr * 28.0);
+              let spiral2 = sin(ang * 7.0 - dr * 48.0 + tm * 2.2);
+              let turb = 0.45 + 0.35 * spiral1 + 0.20 * spiral2;
+              let rings = 0.65 + 0.35 * sin(dr * 65.0 - tm * 4.0);
+              let radial_env = smoothstep(r_s * 1.48, r_s * 1.85, dr) * smoothstep(r_s * 5.6, r_s * 2.0, dr);
+
+              // Relativistic Doppler Beaming + Spectral Shift (Blue-white approaching, Crimson receding)
+              let beta = clamp(0.58 * sqrt(r_s / max(dr, r_s)), 0.0, 0.62);
+              let cos_a = dot(tangent, -gd_next);
+              let doppler_f = sqrt(1.0 - beta * beta) / max(1.0 - beta * cos_a, 0.25);
+              let beaming = clamp(pow(doppler_f, 2.8), 0.12, 4.2);
+
+              let c_red   = vec3<f32>(1.10, 0.14, 0.02);
+              let c_gold  = vec3<f32>(1.55, 0.68, 0.16);
+              let c_blue  = vec3<f32>(0.78, 0.94, 2.15);
+              var spec_c = mix(c_red, c_gold, smoothstep(0.55, 1.05, doppler_f));
+              spec_c = mix(spec_c, c_blue, smoothstep(1.05, 1.65, doppler_f));
+              spec_c = mix(spec_c, vec3<f32>(0.85, 0.96, 2.8), hawk_f * 0.75);
+
+              // Chromatic spectral dispersion at inner rim
+              let edge_disp = exp(-pow((dr - r_s * 1.68) * 18.0, 2.0));
+              let prism = vec3<f32>(
+                smoothstep(r_s * 1.50, r_s * 1.75, dr),
+                1.0,
+                smoothstep(r_s * 1.85, r_s * 1.52, dr)
+              );
+              spec_c = mix(spec_c, spec_c * (0.65 + 0.75 * prism), edge_disp * 0.55);
+
+              bh_accum += spec_c * (turb * rings * radial_env * beaming * 0.78);
+            }
+          }
+
+          gp = gp_next;
+          gd = gd_next;
+          marched += step_sz;
+        }
+      }
+    }
+
+    // Spectral Chromatic Photon Ring (RGB prismatic split around the event horizon rim!)
+    let ring_r = r_s * 1.52;
+    let pr_r = exp(-pow((min_r - ring_r * 0.975) * 42.0, 2.0));
+    let pr_g = exp(-pow((min_r - ring_r * 1.000) * 44.0, 2.0));
+    let pr_b = exp(-pow((min_r - ring_r * 1.028) * 42.0, 2.0));
+    let prism_ring = vec3<f32>(pr_r * 1.85, pr_g * 1.35, pr_b * 2.25) * bh_on;
+    let ring_tint = mix(vec3<f32>(1.15, 0.85, 0.65), vec3<f32>(0.85, 0.95, 2.2), hawk_f);
+
+    if (swallowed) {
+      col = bh_accum * bh_on + prism_ring * ring_tint * (1.4 + 3.5 * hawk_f);
+    } else {
+      let lensed_stars = starfield(gd);
+      if (!hit_ice && !hit_ocn && t_core > 1e8) {
+        col = mix(col, lensed_stars, bh_on);
+      }
+      col += bh_accum * bh_on + prism_ring * ring_tint * (1.2 + 3.5 * hawk_f);
+    }
+  }
+
+  // === 5 EXATONS EXPLOSION + EXPANDING SHOCKWAVE SHELL & HAWKING GAMMA BURST ===
+  if (shat_f > 0.01) {
+    let blast_glow = exp(-closest_r * closest_r * (2.6 / max(shat_f, 0.06))) * shat_f;
+    col += vec3<f32>(2.1, 1.05, 0.35) * blast_glow * 2.8;
+  }
+  if (shat_wave > 0.01 && shat_wave < 2.8) {
+    let shell_d = abs(closest_r - shat_wave);
+    let wave_ring = exp(-shell_d * shell_d * 180.0) * smoothstep(2.8, 0.4, shat_wave);
+    col += vec3<f32>(0.95, 0.65, 0.35) * wave_ring * 1.45;
+  }
+  if (hawk_f > 0.12) {
+    let gamma_glow = exp(-closest_r * closest_r * 3.2) * pow(hawk_f, 2.0);
+    col += vec3<f32>(0.85, 0.96, 2.8) * gamma_glow * 6.0;
+  }
+
+  col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+  col = pow(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+
+  var out : FSOut;
+  out.color = vec4<f32>(col, 1.0);
+  out.depth = out_depth;
+  return out;
+}
+`;
+
+const WGSL_FLUID_COMPUTE = /* wgsl */`
+struct Uniforms {
+  cam_hi_alt : vec4<f32>,
+  cam_lo_r   : vec4<f32>,
+  cam_fwd    : vec4<f32>,
+  cam_right  : vec4<f32>,
+  cam_up     : vec4<f32>,
+  u_meta     : vec4<f32>,
+  sim_ctrl   : vec4<f32>,
+  shard_ctrl : vec4<f32>,
+  burst_info : vec4<f32>,
+  bh_ctrl    : vec4<f32>,
+  fx_ctrl    : vec4<f32>,
+};
+
+struct SimState {
+  mass_units : atomic<i32>,
+  r_live     : f32,
+  pressure   : f32,
+  vortex_on  : f32,
+  vortex_dir : vec4<f32>,
+};
+
+struct Particle {
+  pos   : vec3<f32>,
+  state : u32,
+  vel   : vec3<f32>,
+  temp  : f32,
+};
+
+@group(0) @binding(0) var<uniform> u : Uniforms;
+@group(0) @binding(1) var<storage, read> brick_grid : array<u32>;
+@group(0) @binding(2) var<storage, read> brick_pool : array<u32>;
+@group(0) @binding(3) var<storage, read> craters    : array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> particles : array<Particle>;
+@group(0) @binding(5) var<storage, read_write> sim_state : SimState;
+
+const WORLD_HALF : f32 = 1.12;
+const WORLD_SPAN : f32 = 2.24;
+const SDF_BAND   : f32 = 0.24;
+const INV_127    : f32 = 0.0078740157;
+const R_OCEAN_MAX : f32 = 0.935;
+const R_CORE      : f32 = 0.52;
+const INIT_MASS   : f32 = ${INIT_OCEAN_MASS}.0;
+
+var<workgroup> wg_mass_delta : atomic<i32>;
+
+fn pcg(v_in : u32) -> u32 {
+  var state = v_in * 747796405u + 2891336453u;
+  let word  = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+fn part1by2(n_in : u32) -> u32 {
+  var n = n_in & 0x000003ffu;
+  n = (n ^ (n << 16u)) & 0xff0000ffu;
+  n = (n ^ (n <<  8u)) & 0x0300f00fu;
+  n = (n ^ (n <<  4u)) & 0x030c30c3u;
+  n = (n ^ (n <<  2u)) & 0x09249249u;
+  return n;
+}
+
+fn morton3(x : u32, y : u32, z : u32) -> u32 {
+  return (part1by2(z) << 2u) | (part1by2(y) << 1u) | part1by2(x);
+}
+
+fn read_brick_id(m : u32) -> u32 {
+  let w = brick_grid[m >> 1u];
+  return (w >> ((m & 1u) << 4u)) & 0xFFFFu;
+}
+
+fn read_voxel_sdf(brick_id : u32, vx : u32, vy : u32, vz : u32) -> f32 {
+  let byte_idx = (brick_id << 9u) | (vz << 6u) | (vy << 3u) | vx;
+  let word = brick_pool[byte_idx >> 2u];
+  let shift = (byte_idx & 3u) << 3u;
+  let s8 = extractBits(i32(word), shift, 8u);
+  return f32(s8) * (SDF_BAND * INV_127);
+}
+
+fn sample_ice_sdf(p : vec3<f32>) -> f32 {
+  let g = (p + vec3<f32>(WORLD_HALF)) * (16.0 / WORLD_SPAN);
+  let b = vec3<i32>(floor(g));
+  if (any(b < vec3<i32>(0)) || any(b > vec3<i32>(15))) {
+    return length(p) - 1.0;
+  }
+  let m = morton3(u32(b.x), u32(b.y), u32(b.z));
+  let id = read_brick_id(m);
+  if (id == 0xFFFFu) { return  0.08; }
+  if (id == 0xFFFEu) { return -0.08; }
+
+  let f = clamp((g - vec3<f32>(b)) * 6.0 + vec3<f32>(0.5), vec3<f32>(0.5), vec3<f32>(6.499));
+  let i0 = vec3<u32>(floor(f));
+  let fr = f - vec3<f32>(i0);
+
+  let c000 = read_voxel_sdf(id, i0.x,      i0.y,      i0.z);
+  let c100 = read_voxel_sdf(id, i0.x + 1u, i0.y,      i0.z);
+  let c010 = read_voxel_sdf(id, i0.x,      i0.y + 1u, i0.z);
+  let c110 = read_voxel_sdf(id, i0.x + 1u, i0.y + 1u, i0.z);
+  let c001 = read_voxel_sdf(id, i0.x,      i0.y,      i0.z + 1u);
+  let c101 = read_voxel_sdf(id, i0.x + 1u, i0.y,      i0.z + 1u);
+  let c011 = read_voxel_sdf(id, i0.x,      i0.y + 1u, i0.z + 1u);
+  let c111 = read_voxel_sdf(id, i0.x + 1u, i0.y + 1u, i0.z + 1u);
+
+  let c00 = mix(c000, c100, fr.x);
+  let c10 = mix(c010, c110, fr.x);
+  let c01 = mix(c001, c101, fr.x);
+  let c11 = mix(c011, c111, fr.x);
+  return mix(mix(c00, c10, fr.y), mix(c01, c11, fr.y), fr.z);
+}
+
+fn sample_ice_grad(p : vec3<f32>) -> vec3<f32> {
+  let e : f32 = 0.012;
+  return normalize(vec3<f32>(
+    sample_ice_sdf(p + vec3<f32>(e, 0.0, 0.0)) - sample_ice_sdf(p - vec3<f32>(e, 0.0, 0.0)),
+    sample_ice_sdf(p + vec3<f32>(0.0, e, 0.0)) - sample_ice_sdf(p - vec3<f32>(0.0, e, 0.0)),
+    sample_ice_sdf(p + vec3<f32>(0.0, 0.0, e)) - sample_ice_sdf(p - vec3<f32>(0.0, 0.0, e))
+  ));
+}
+
+// 1-thread prep pass: update R_live via R^3 volume law and compute vortex surface target
+@compute @workgroup_size(1)
+fn cs_prep() {
+  let raw_m = atomicLoad(&sim_state.mass_units);
+  let clamped_m = clamp(raw_m, 0, ${INIT_OCEAN_MASS});
+  atomicStore(&sim_state.mass_units, clamped_m);
+
+  let f_lost = 1.0 - f32(clamped_m) / INIT_MASS;
+  let r3_max  = R_OCEAN_MAX * R_OCEAN_MAX * R_OCEAN_MAX;
+  let r3_core = R_CORE * R_CORE * R_CORE;
+  let r_live  = pow(max(r3_core, r3_max - f_lost * (r3_max - r3_core)), 1.0 / 3.0);
+
+  sim_state.r_live = r_live;
+  sim_state.pressure = clamp((r_live - R_CORE) / (R_OCEAN_MAX - R_CORE), 0.0, 1.0);
+  sim_state.vortex_on = u.sim_ctrl.y;
+
+  let ro = u.cam_hi_alt.xyz + u.cam_lo_r.xyz;
+  let ray_dir = normalize(
+    u.cam_fwd.xyz +
+    u.cam_right.xyz * (u.sim_ctrl.z * u.cam_right.w * u.cam_up.w) +
+    u.cam_up.xyz    * (u.sim_ctrl.w * u.cam_up.w)
+  );
+  let b = dot(ro, ray_dir);
+  let c = dot(ro, ro) - r_live * r_live;
+  let disc = b * b - c;
+  var hit_dir = normalize(-ro);
+  var focus_t = max(0.35, length(ro) - 1.35);
+  if (disc > 0.0) {
+    let t_hit = max(0.05, -b - sqrt(disc));
+    hit_dir = normalize(ro + ray_dir * t_hit);
+    focus_t = max(0.25, t_hit - 0.52);
+  }
+  sim_state.vortex_dir = vec4<f32>(hit_dir, focus_t);
+}
+
+@compute @workgroup_size(128)
+fn cs_water(
+  @builtin(global_invocation_id) gid : vec3<u32>,
+  @builtin(local_invocation_id)  lid : vec3<u32>
+) {
+  if (lid.x == 0u) {
+    atomicStore(&wg_mass_delta, 0);
+  }
+  workgroupBarrier();
+
+  let idx = gid.x;
+  var local_delta : i32 = 0;
+
+  if (idx < ${NUM_PARTICLES}u) {
+    var pt = particles[idx];
+    let n_craters = u32(u.u_meta.x);
+    let dt = clamp(u.sim_ctrl.x, 0.001, 0.033);
+    var phase = pt.state & 3u;
+    var vac_ticks = (pt.state >> 2u) & 0x3FFFu;
+    let seed_bits = pt.state & 0xFFFF0000u;
+
+    let r_live = sim_state.r_live;
+    let pressure = sim_state.pressure;
+
+    if (phase == 0u) {
+      let bh_sp = u.bh_ctrl.x;
+      if (u.bh_ctrl.w > 0.92) {
+        let h1 = pcg(idx ^ u32(u.cam_fwd.w * 1000.0));
+        let h2 = pcg(h1);
+        let h3 = pcg(h2);
+        let dir = normalize(vec3<f32>(
+          f32(h1 & 0xFFFFu) / 65535.0 - 0.5,
+          f32(h2 & 0xFFFFu) / 65535.0 - 0.5,
+          f32(h3 & 0xFFFFu) / 65535.0 - 0.5
+        ) + vec3<f32>(0.001, 0.002, -0.001));
+        pt.pos = dir * (0.55 + 0.38 * (f32(h1 >> 16u) / 65535.0));
+        pt.vel = dir * (0.75 + 1.35 * (f32(h2 >> 16u) / 65535.0));
+        pt.temp = 1.0;
+        pt.state = (h1 & 0xFFFF0000u) | 1u;
+        particles[idx] = pt;
+        local_delta = -10;
+      } else if (bh_sp > 0.5 && pressure > 0.02 && ((idx + u32(u.cam_fwd.w * 120.0)) & 15u) == 0u) {
+        let h1 = pcg(idx ^ u32(u.cam_fwd.w * 1000.0));
+        let h2 = pcg(h1);
+        let h3 = pcg(h2);
+        let dir = normalize(vec3<f32>(
+          f32(h1 & 0xFFFFu) / 65535.0 - 0.5,
+          f32(h2 & 0xFFFFu) / 65535.0 - 0.5,
+          f32(h3 & 0xFFFFu) / 65535.0 - 0.5
+        ) + vec3<f32>(0.001, 0.002, -0.001));
+        let dn = normalize(vec3<f32>(0.16, 0.95, 0.25));
+        let tan_v = normalize(cross(dn, dir) + vec3<f32>(0.001, 0.0, 0.0));
+        pt.pos = dir * (r_live + 0.02);
+        pt.vel = tan_v * 1.15 - dir * 0.45;
+        pt.temp = 1.0;
+        pt.state = (h1 & 0xFFFF0000u) | 1u;
+        particles[idx] = pt;
+        local_delta = -6;
+      } else if (n_craters > 0u && pressure > 0.02) {
+        let ci = idx % n_craters;
+        let cr = craters[ci];
+        let dir = normalize(cr.xyz);
+
+        let h1 = pcg(idx ^ u32(u.cam_fwd.w * 1000.0));
+        let h2 = pcg(h1);
+        let h3 = pcg(h2);
+        let rx = (f32(h1 & 0xFFFFu) / 65535.0 - 0.5) * 2.0;
+        let ry = (f32(h2 & 0xFFFFu) / 65535.0 - 0.5) * 2.0;
+        let rz = (f32(h3 & 0xFFFFu) / 65535.0 - 0.5) * 2.0;
+        let tangent = normalize(cross(dir, vec3<f32>(ry + 0.13, rz - 0.21, rx + 0.37)));
+        let spread = normalize(dir + tangent * (0.28 * cr.w * 5.0));
+
+        pt.pos = dir * (r_live + 0.006) + tangent * (cr.w * 0.22 * rx);
+        let speed = (0.35 + 0.85 * pressure) * (0.5 + 0.75 * (f32(h3 >> 16u) / 65535.0));
+        pt.vel = spread * speed;
+        pt.temp = 1.0;
+        pt.state = (h1 & 0xFFFF0000u) | 1u;
+        particles[idx] = pt;
+        local_delta = -4; // Erupted from ocean reservoir
+      }
+    } else {
+      let r = length(pt.pos);
+      let radial = pt.pos / max(r, 0.0001);
+      let bh_on = u.bh_ctrl.x;
+      let r_s   = u.bh_ctrl.y;
+      var dt_eff = dt;
+      var acc = -radial * (0.62 / max(r * r, 0.45));
+
+      if (bh_on > 0.05 && r_s > 0.01) {
+        let dn = normalize(vec3<f32>(0.16, 0.95, 0.25));
+        let gamma_g = sqrt(clamp(1.0 - r_s / max(r, r_s * 1.03), 0.06, 1.0));
+        dt_eff = dt * gamma_g;
+        let bh_tan = normalize(cross(dn, radial) + vec3<f32>(0.001, 0.0, 0.0));
+        let plane_pull = -dn * dot(pt.pos, dn) * 3.2;
+        acc = -radial * (4.2 * bh_on / max(r * r, 0.09)) + bh_tan * (2.6 * bh_on / max(r, 0.22)) + plane_pull * bh_on;
+        pt.vel *= (1.0 - 0.32 * dt * bh_on);
+      }
+      if (u.bh_ctrl.z > 0.85) {
+        acc += radial * 18.0;
+      }
+
+      // Focal Vortex Tornado ("F" / Space): pulls toward focus pocket in front of planet with damping!
+      if (sim_state.vortex_on > 0.5) {
+        let ro = u.cam_hi_alt.xyz + u.cam_lo_r.xyz;
+        let ray_dir = normalize(
+          u.cam_fwd.xyz +
+          u.cam_right.xyz * (u.sim_ctrl.z * u.cam_right.w * u.cam_up.w) +
+          u.cam_up.xyz    * (u.sim_ctrl.w * u.cam_up.w)
+        );
+        let focus_pt = ro + ray_dir * sim_state.vortex_dir.w;
+        let to_focus = focus_pt - pt.pos;
+        let dist_focus = length(to_focus);
+
+        let to_p = pt.pos - ro;
+        let proj = dot(to_p, ray_dir);
+        let axis_pt = ro + ray_dir * max(0.1, proj);
+        let axis_off = axis_pt - pt.pos;
+        let dist_axis = length(axis_off);
+
+        let pull_focus = to_focus / max(dist_focus, 0.02);
+        let swirl = cross(ray_dir, -axis_off);
+        let falloff = 1.0 / (0.14 + dist_axis * dist_axis * 2.2);
+
+        acc += pull_focus * (2.6 * falloff) + swirl * (6.8 * falloff);
+        // Viscous pocket damping prevents particles from slingshotting past camera to infinity
+        if (dist_focus < 0.45) {
+          pt.vel *= 0.965;
+        }
+        if (phase == 3u && dist_axis < 0.35) {
+          phase = 1u;
+        }
+      }
+
+      pt.vel += acc * dt_eff;
+      pt.pos += pt.vel * dt_eff;
+      if (u.bh_ctrl.x > 0.5 && length(pt.pos) < max(0.04, u.bh_ctrl.y * 1.08)) {
+        phase = 0u;
+        vac_ticks = 0u;
+      }
+
+      let nr = length(pt.pos);
+
+      // Rain / fallback onto shrinking ocean sphere refills mass reservoir!
+      if (u.bh_ctrl.x <= 0.5 && u.fx_ctrl.x <= 0.5 && nr <= r_live) {
+        let vn = dot(pt.vel, pt.pos / max(nr, 0.0001));
+        if (vn < -0.18 && r_live > R_CORE + 0.015) {
+          // Reabsorbed back into ocean
+          phase = 0u;
+          vac_ticks = 0u;
+          local_delta = 4;
+        } else {
+          let n_ocn = pt.pos / max(nr, 0.0001);
+          pt.pos = n_ocn * (r_live + 0.002);
+          if (vn < 0.0) {
+            pt.vel -= n_ocn * (1.18 * vn);
+          }
+          pt.vel *= 0.985;
+        }
+      } else if (nr < 1.05 && nr > 0.85) {
+        let d_ice = sample_ice_sdf(pt.pos);
+        if (d_ice < 0.0) {
+          let n_ice = sample_ice_grad(pt.pos);
+          pt.pos -= n_ice * (d_ice - 0.002);
+          let vn = dot(pt.vel, n_ice);
+          if (vn < 0.0) {
+            pt.vel -= n_ice * (1.10 * vn);
+          }
+          pt.vel *= 0.992;
+        }
+      }
+
+      // Vacuum crystallization -> ICE_CRYSTAL ring
+      if (phase != 0u) {
+        if (nr > 1.06) {
+          vac_ticks = min(vac_ticks + 1u, 16383u);
+          if (vac_ticks > 115u && phase != 3u) {
+            phase = 3u;
+            let orb_tan = normalize(cross(vec3<f32>(0.15, 1.0, 0.08), radial));
+            pt.vel = mix(pt.vel, orb_tan * sqrt(0.62 / max(nr, 1.0)), 0.35);
+          }
+        } else {
+          if (vac_ticks > 0u) { vac_ticks -= 1u; }
+          if (phase == 3u && nr < 1.01) { phase = 1u; }
+        }
+
+        // Permanent loss only when really escaped far into deep space (no sudden cut on F release!)
+        if (nr > 5.4) {
+          phase = 0u;
+          vac_ticks = 0u;
+        }
+      }
+
+      pt.state = seed_bits | (vac_ticks << 2u) | (phase & 3u);
+      particles[idx] = pt;
+    }
+  }
+
+  if (local_delta != 0) {
+    atomicAdd(&wg_mass_delta, local_delta);
+  }
+  workgroupBarrier();
+  if (lid.x == 0u) {
+    let d = atomicLoad(&wg_mass_delta);
+    if (d != 0) {
+      atomicAdd(&sim_state.mass_units, d);
+    }
+  }
+}
+`;
+
+const WGSL_FLUID_RENDER = /* wgsl */`
+struct Uniforms {
+  cam_hi_alt : vec4<f32>,
+  cam_lo_r   : vec4<f32>,
+  cam_fwd    : vec4<f32>,
+  cam_right  : vec4<f32>,
+  cam_up     : vec4<f32>,
+  u_meta     : vec4<f32>,
+  sim_ctrl   : vec4<f32>,
+  shard_ctrl : vec4<f32>,
+  burst_info : vec4<f32>,
+  bh_ctrl    : vec4<f32>,
+  fx_ctrl    : vec4<f32>,
+};
+
+struct Particle {
+  pos   : vec3<f32>,
+  state : u32,
+  vel   : vec3<f32>,
+  temp  : f32,
+};
+
+@group(0) @binding(0) var<uniform> u : Uniforms;
+@group(0) @binding(4) var<storage, read> particles : array<Particle>;
+
+const Z_NEAR : f32 = 0.00005;
+
+struct PVSOut {
+  @builtin(position) pos : vec4<f32>,
+  @location(0) local_uv : vec2<f32>,
+  @location(1) col : vec4<f32>,
+};
+
+fn project_pt(p : vec3<f32>, ro : vec3<f32>) -> vec3<f32> {
+  let rel = p - ro;
+  let z_view = dot(rel, u.cam_fwd.xyz);
+  if (z_view <= Z_NEAR) {
+    return vec3<f32>(2.0, 2.0, -1.0);
+  }
+  let x_view = dot(rel, u.cam_right.xyz);
+  let y_view = dot(rel, u.cam_up.xyz);
+  let tan_fov = u.cam_up.w;
+  let aspect  = u.cam_right.w;
+  return vec3<f32>(
+    x_view / (z_view * aspect * tan_fov),
+    y_view / (z_view * tan_fov),
+    z_view
+  );
+}
+
+@vertex
+fn vs_particle(
+  @builtin(vertex_index) vid : u32,
+  @builtin(instance_index) iid : u32
+) -> PVSOut {
+  var out : PVSOut;
+  let pt = particles[iid];
+  let phase = pt.state & 3u;
+  if (phase == 0u) {
+    out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+    out.local_uv = vec2<f32>(0.0);
+    out.col = vec4<f32>(0.0);
+    return out;
+  }
+
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>( 1.0, -1.0), vec2<f32>( 1.0,  1.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>( 1.0,  1.0), vec2<f32>(-1.0,  1.0)
+  );
+  let q = corners[vid];
+
+  let ro = u.cam_hi_alt.xyz + u.cam_lo_r.xyz;
+  let p0 = project_pt(pt.pos, ro);
+  if (p0.z <= Z_NEAR) {
+    out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+    out.local_uv = vec2<f32>(0.0);
+    out.col = vec4<f32>(0.0);
+    return out;
+  }
+
+  let seed_norm = f32((pt.state >> 16u) & 0xFFFFu) / 65535.0;
+  let jitter_sz = 0.55 + 0.85 * seed_norm;
+  let world_r = select(0.0042, 0.0024, phase == 3u) * jitter_sz;
+
+  let tan_fov = u.cam_up.w;
+  let aspect  = u.cam_right.w;
+  let base_px = max(0.0014, world_r / (p0.z * tan_fov));
+  let base_sx = base_px / aspect;
+  let base_sy = base_px;
+
+  // Velocity-stretched streak in screen space!
+  let p1 = project_pt(pt.pos + pt.vel * 0.024, ro);
+  var dir2 = vec2<f32>(1.0, 0.0);
+  var streak : f32 = 1.0;
+  if (p1.z > Z_NEAR && phase != 3u) {
+    let dv = vec2<f32>((p1.x - p0.x) * aspect, p1.y - p0.y);
+    let dlen = length(dv);
+    if (dlen > 0.0005) {
+      dir2 = dv / dlen;
+      streak = clamp(1.0 + dlen / max(base_px, 0.001), 1.0, 7.5);
+    }
+  }
+  let perp2 = vec2<f32>(-dir2.y, dir2.x);
+  let offset_aspect = dir2 * (q.x * base_px * streak) + perp2 * (q.y * base_px);
+  let ndc_z = clamp(Z_NEAR / p0.z, 0.000001, 0.999999);
+
+  out.pos = vec4<f32>(p0.x + offset_aspect.x / aspect, p0.y + offset_aspect.y, ndc_z, 1.0);
+  out.local_uv = q;
+
+  var final_c : vec3<f32>;
+  var final_a : f32;
+  if (phase == 3u) {
+    final_c = vec3<f32>(0.84, 0.96, 1.0);
+    final_a = 0.65;
+  } else {
+    let spd = clamp(length(pt.vel) * 0.85, 0.0, 1.0);
+    final_c = mix(vec3<f32>(0.06, 0.60, 0.98), vec3<f32>(0.72, 0.96, 1.0), spd);
+    final_a = mix(0.55, 0.34, spd);
+  }
+  if (u.bh_ctrl.x > 0.05 && u.bh_ctrl.y > 0.01) {
+    let rr = length(pt.pos);
+    let redshift = clamp((u.bh_ctrl.y * 2.6) / max(rr, 0.1), 0.0, 1.0) * u.bh_ctrl.x;
+    let red_c = mix(vec3<f32>(1.0, 0.45, 0.10), vec3<f32>(0.75, 0.05, 0.02), redshift);
+    final_c = mix(final_c, red_c, redshift * 0.92);
+  }
+  out.col = vec4<f32>(final_c, final_a);
+  return out;
+}
+
+@fragment
+fn fs_particle(in : PVSOut) -> @location(0) vec4<f32> {
+  let r2 = dot(in.local_uv, in.local_uv);
+  if (r2 > 1.0) { discard; }
+  let soft = pow(1.0 - r2, 1.8) * in.col.a;
+  return vec4<f32>(in.col.rgb * soft, soft);
+}
+`;
+
+
+const WGSL_SHARD_COMPUTE = /* wgsl */`
+struct Uniforms {
+  cam_hi_alt : vec4<f32>,
+  cam_lo_r   : vec4<f32>,
+  cam_fwd    : vec4<f32>,
+  cam_right  : vec4<f32>,
+  cam_up     : vec4<f32>,
+  u_meta     : vec4<f32>,
+  sim_ctrl   : vec4<f32>,
+  shard_ctrl : vec4<f32>, // x=cluster_on, y=shockwave_on, z=iceberg_new_count, w=burst_active
+  burst_info : vec4<f32>, // xyz=hit_pos, w=radius
+  bh_ctrl    : vec4<f32>, // x=bh_strength, y=r_s, z=hawking_flash, w=shatter_flash
+  fx_ctrl    : vec4<f32>,
+};
+
+struct SimState {
+  mass_units : i32,
+  r_live     : f32,
+  pressure   : f32,
+  vortex_on  : f32,
+  vortex_dir : vec4<f32>,
+};
+
+struct Shard {
+  pos_r : vec4<f32>, // xyz = pos, w = radius
+  vel   : vec3<f32>,
+  flags : u32,       // bits 0..1: 0=off,1=shard,2=iceberg; bits 2..15: seed; bits 16..31: spin
+};
+
+struct GridCell {
+  mass : atomic<i32>,
+  px   : atomic<i32>,
+  py   : atomic<i32>,
+  pz   : atomic<i32>,
+  vx   : atomic<i32>,
+  vy   : atomic<i32>,
+  vz   : atomic<i32>,
+  cnt  : atomic<i32>,
+};
+
+@group(0) @binding(0) var<uniform> u : Uniforms;
+@group(0) @binding(4) var<storage, read_write> shards     : array<Shard>;
+@group(0) @binding(5) var<storage, read>       sim_state  : SimState;
+@group(0) @binding(6) var<storage, read_write> shard_grid : array<GridCell>;
+@group(0) @binding(7) var<storage, read>       icebergs   : array<vec4<f32>>;
+
+const GRID_DIM  : i32 = 32;
+const GRID_HALF : f32 = 2.4;
+const GRID_SPAN : f32 = 4.8;
+
+fn pcg_s(v_in : u32) -> u32 {
+  var state = v_in * 747796405u + 2891336453u;
+  let word  = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+@compute @workgroup_size(128)
+fn cs_shard_grid_clear(@builtin(global_invocation_id) gid : vec3<u32>) {
+  let i = gid.x;
+  if (i >= ${SHARD_GRID_TOT}u) { return; }
+  atomicStore(&shard_grid[i].mass, 0);
+  atomicStore(&shard_grid[i].px, 0);
+  atomicStore(&shard_grid[i].py, 0);
+  atomicStore(&shard_grid[i].pz, 0);
+  atomicStore(&shard_grid[i].vx, 0);
+  atomicStore(&shard_grid[i].vy, 0);
+  atomicStore(&shard_grid[i].vz, 0);
+  atomicStore(&shard_grid[i].cnt, 0);
+}
+
+@compute @workgroup_size(128)
+fn cs_shard_grid_splat(@builtin(global_invocation_id) gid : vec3<u32>) {
+  let i = gid.x;
+  if (i >= ${NUM_SHARDS}u) { return; }
+  let sh = shards[i];
+  if ((sh.flags & 3u) == 0u) { return; }
+
+  let g = (sh.pos_r.xyz + vec3<f32>(GRID_HALF)) * (f32(GRID_DIM) / GRID_SPAN);
+  let c = vec3<i32>(floor(g));
+  if (any(c < vec3<i32>(0)) || any(c >= vec3<i32>(GRID_DIM))) { return; }
+
+  let ci = u32((c.z * GRID_DIM + c.y) * GRID_DIM + c.x);
+  let m_w : i32 = select(10i, 80i, (sh.flags & 3u) == 2u);
+  atomicAdd(&shard_grid[ci].mass, m_w);
+  atomicAdd(&shard_grid[ci].px, i32(sh.pos_r.x * 512.0));
+  atomicAdd(&shard_grid[ci].py, i32(sh.pos_r.y * 512.0));
+  atomicAdd(&shard_grid[ci].pz, i32(sh.pos_r.z * 512.0));
+  atomicAdd(&shard_grid[ci].vx, i32(sh.vel.x * 256.0));
+  atomicAdd(&shard_grid[ci].vy, i32(sh.vel.y * 256.0));
+  atomicAdd(&shard_grid[ci].vz, i32(sh.vel.z * 256.0));
+  atomicAdd(&shard_grid[ci].cnt, 1);
+}
+
+@compute @workgroup_size(128)
+fn cs_shards(@builtin(global_invocation_id) gid : vec3<u32>) {
+  let idx = gid.x;
+  if (idx >= ${NUM_SHARDS}u) { return; }
+
+  var sh = shards[idx];
+  var kind = sh.flags & 3u;
+  let tm_u = u32(u.cam_fwd.w * 1000.0);
+  let h1 = pcg_s(idx ^ (tm_u * 2654435761u));
+  let h2 = pcg_s(h1);
+  let h3 = pcg_s(h2);
+
+  // 1. Spawn detached 3D icebergs from BFS islands
+  let n_bergs = u32(u.shard_ctrl.z);
+  let berg_base = (tm_u * 37u) % 4096u;
+  if (n_bergs > 0u && idx >= berg_base && idx < berg_base + n_bergs * 10u) {
+    let rel_i = idx - berg_base;
+    let slot = rel_i % n_bergs;
+    let berg = icebergs[slot];
+    let rx = (f32(h1 & 0xFFFFu) / 65535.0 - 0.5) * 2.0;
+    let ry = (f32(h2 & 0xFFFFu) / 65535.0 - 0.5) * 2.0;
+    let rz = (f32(h3 & 0xFFFFu) / 65535.0 - 0.5) * 2.0;
+    let dir = normalize(berg.xyz + vec3<f32>(rx, ry, rz) * 0.04);
+    let tan_v = normalize(cross(vec3<f32>(0.1, 1.0, 0.2), dir));
+    let is_core_berg = (rel_i < n_bergs);
+    sh.pos_r = vec4<f32>(
+      berg.xyz + vec3<f32>(rx, ry, rz) * select(0.035, 0.005, is_core_berg),
+      select(0.011 + 0.013 * (f32(h1 >> 16u) / 65535.0), berg.w, is_core_berg)
+    );
+    sh.vel = dir * (0.28 + 0.22 * (f32(h2 >> 16u) / 65535.0)) + tan_v * 0.42;
+    sh.flags = ((h1 & 0x3FFFu) << 2u) | ((h2 & 0xFFFFu) << 16u) | select(1u, 2u, is_core_berg);
+    shards[idx] = sh;
+    return;
+  }
+
+  // 1b. "5 EXATONS" SHATTER: blast 45,000 ice crust shards + 20,000 molten core chunks!
+  if (kind == 0u && u.bh_ctrl.w > 0.92 && (idx & 3u) < 3u) {
+    let rx = (f32(h1 & 0xFFFFu) / 65535.0 - 0.5) * 2.0;
+    let ry = (f32(h2 & 0xFFFFu) / 65535.0 - 0.5) * 2.0;
+    let rz = (f32(h3 & 0xFFFFu) / 65535.0 - 0.5) * 2.0;
+    let dir = normalize(vec3<f32>(rx, ry, rz) + vec3<f32>(0.001, 0.002, -0.001));
+    let is_core_chunk = ((idx & 3u) == 2u);
+    let rad_p = select(0.93 + 0.07 * (f32(h1 >> 16u) / 65535.0), 0.12 + 0.40 * (f32(h1 >> 16u) / 65535.0), is_core_chunk);
+    let spd   = select(0.60 + 1.55 * (f32(h2 >> 16u) / 65535.0), 0.35 + 1.05 * (f32(h2 >> 16u) / 65535.0), is_core_chunk);
+    let sz    = select(0.005 + 0.018 * pow(f32(h3 >> 16u) / 65535.0, 2.0), 0.010 + 0.028 * pow(f32(h3 >> 16u) / 65535.0, 1.8), is_core_chunk);
+    sh.pos_r  = vec4<f32>(dir * rad_p, sz);
+    sh.vel    = dir * spd + cross(vec3<f32>(0.1, 1.0, 0.15), dir) * 0.28;
+    sh.flags  = ((h1 & 0x3FFFu) << 2u) | ((h2 & 0xFFFFu) << 16u) | select(1u, 3u, is_core_chunk);
+    shards[idx] = sh;
+    return;
+  }
+
+  // 2. Spawn impact shard fan on LMB fracture (~3100 shards per click!)
+  if (kind == 0u && u.shard_ctrl.w > 0.5 && ((idx + tm_u) & 63u) < 2u) {
+    let hit_p = u.burst_info.xyz;
+    let rad   = max(0.08, u.burst_info.w);
+    let dir   = normalize(hit_p);
+    let rx = (f32(h1 & 0xFFFFu) / 65535.0 - 0.5) * 2.0;
+    let ry = (f32(h2 & 0xFFFFu) / 65535.0 - 0.5) * 2.0;
+    let rz = (f32(h3 & 0xFFFFu) / 65535.0 - 0.5) * 2.0;
+    let jit = vec3<f32>(rx, ry, rz);
+    let tang = jit - dir * dot(jit, dir);
+    let speed = 0.45 + 0.85 * (f32(h1 >> 16u) / 65535.0);
+    let sz = 0.0045 + 0.014 * pow(f32(h2 >> 16u) / 65535.0, 2.2);
+
+    sh.pos_r = vec4<f32>(hit_p + tang * (rad * 0.55) + dir * 0.012, sz);
+    sh.vel   = normalize(dir * 0.72 + tang * 1.15) * speed;
+    sh.flags = ((h1 & 0x3FFFu) << 2u) | ((h2 & 0xFFFFu) << 16u) | 1u;
+    shards[idx] = sh;
+    return;
+  }
+
+  if (kind == 0u) { return; }
+
+  let dt = clamp(u.sim_ctrl.x, 0.001, 0.033);
+  let r = length(sh.pos_r.xyz);
+  let radial = sh.pos_r.xyz / max(r, 0.0001);
+  let bh_on = u.bh_ctrl.x;
+  let r_s   = u.bh_ctrl.y;
+  var dt_s  = dt;
+
+  var acc = -radial * (0.62 / max(r * r, 0.45));
+  if (bh_on > 0.05 && r_s > 0.01) {
+    let dn = normalize(vec3<f32>(0.16, 0.95, 0.25));
+    let gamma_g = sqrt(clamp(1.0 - r_s / max(r, r_s * 1.03), 0.06, 1.0));
+    dt_s = dt * gamma_g;
+    let bh_tan = normalize(cross(dn, radial) + vec3<f32>(0.001, 0.0, 0.0));
+    let plane_pull = -dn * dot(sh.pos_r.xyz, dn) * 3.0;
+    acc = -radial * (4.6 * bh_on / max(r * r, 0.10)) + bh_tan * (2.4 * bh_on / max(r, 0.24)) + plane_pull * bh_on;
+    sh.vel *= (1.0 - 0.35 * dt * bh_on);
+  }
+  if (u.bh_ctrl.z > 0.85) {
+    acc += radial * 22.0;
+  }
+
+  // Particle-Mesh / Boids Clustering ("monster-crowd" amplified attraction!)
+  if (u.shard_ctrl.x > 0.5) {
+    let g = (sh.pos_r.xyz + vec3<f32>(GRID_HALF)) * (f32(GRID_DIM) / GRID_SPAN);
+    let c = vec3<i32>(floor(g));
+    if (all(c >= vec3<i32>(1)) && all(c < vec3<i32>(GRID_DIM - 1))) {
+      var clust_f = vec3<f32>(0.0);
+      var align_v = vec3<f32>(0.0);
+      var w_sum   = 0.0;
+
+      for (var dz : i32 = -1; dz <= 1; dz = dz + 1) {
+        for (var dy : i32 = -1; dy <= 1; dy = dy + 1) {
+          for (var dx : i32 = -1; dx <= 1; dx = dx + 1) {
+            let nci = u32(((c.z + dz) * GRID_DIM + (c.y + dy)) * GRID_DIM + (c.x + dx));
+            let cnt = atomicLoad(&shard_grid[nci].cnt);
+            if (cnt > 0) {
+              let cm = f32(atomicLoad(&shard_grid[nci].mass));
+              let avg_p = vec3<f32>(
+                f32(atomicLoad(&shard_grid[nci].px)),
+                f32(atomicLoad(&shard_grid[nci].py)),
+                f32(atomicLoad(&shard_grid[nci].pz))
+              ) / (512.0 * f32(cnt));
+              let avg_v = vec3<f32>(
+                f32(atomicLoad(&shard_grid[nci].vx)),
+                f32(atomicLoad(&shard_grid[nci].vy)),
+                f32(atomicLoad(&shard_grid[nci].vz))
+              ) / (256.0 * f32(cnt));
+
+              let diff = avg_p - sh.pos_r.xyz;
+              let d2 = dot(diff, diff);
+              let inv_soft = 1.0 / pow(d2 + 0.0085, 1.5);
+              let rep = select(1.0, -0.45, (dx == 0 && dy == 0 && dz == 0 && cnt > 14));
+              clust_f += diff * (cm * 0.0024 * inv_soft * rep);
+              align_v += avg_v * f32(cnt);
+              w_sum   += f32(cnt);
+            }
+          }
+        }
+      }
+      acc += clamp(clust_f, vec3<f32>(-2.8), vec3<f32>(2.8));
+      if (w_sum > 1.0) {
+        let swarm_v = align_v / w_sum;
+        acc += (swarm_v - sh.vel) * 0.85;
+      }
+    }
+  }
+
+  // Vortex "F" / Space pull
+  if (sim_state.vortex_on > 0.5) {
+    let ro = u.cam_hi_alt.xyz + u.cam_lo_r.xyz;
+    let ray_dir = normalize(
+      u.cam_fwd.xyz +
+      u.cam_right.xyz * (u.sim_ctrl.z * u.cam_right.w * u.cam_up.w) +
+      u.cam_up.xyz    * (u.sim_ctrl.w * u.cam_up.w)
+    );
+    let focus_pt = ro + ray_dir * sim_state.vortex_dir.w;
+    let to_focus = focus_pt - sh.pos_r.xyz;
+    let dist_focus = length(to_focus);
+    let axis_pt = ro + ray_dir * max(0.1, dot(sh.pos_r.xyz - ro, ray_dir));
+    let axis_off = axis_pt - sh.pos_r.xyz;
+    let dist_axis = length(axis_off);
+    let falloff = 1.0 / (0.18 + dist_axis * dist_axis * 2.0);
+    let mass_inv = select(1.0, 0.45, kind == 2u);
+    acc += (normalize(to_focus) * 2.2 + cross(ray_dir, -axis_off) * 5.2) * (falloff * mass_inv);
+    if (dist_focus < 0.45) { sh.vel *= 0.975; }
+  }
+
+  // Shockwave ("X") radial blast from cursor ray
+  if (u.shard_ctrl.y > 0.5) {
+    let blast_pt = sim_state.vortex_dir.xyz * sim_state.r_live;
+    let diff = sh.pos_r.xyz - blast_pt;
+    let d = max(length(diff), 0.06);
+    sh.vel += (diff / d) * (1.8 / (d * d * 4.0 + 0.25));
+  }
+
+  sh.vel += acc * dt_s;
+  sh.pos_r = vec4<f32>(sh.pos_r.xyz + sh.vel * dt_s, sh.pos_r.w);
+
+  // Bounce / float on live ocean/core, or get swallowed by Black Hole event horizon
+  let nr = length(sh.pos_r.xyz);
+  if (bh_on > 0.5 && nr < max(0.05, r_s * 1.12)) {
+    sh.flags = 0u;
+    shards[idx] = sh;
+    return;
+  }
+  let floor_r = select(max(0.52, sim_state.r_live), 0.0, bh_on > 0.5) + sh.pos_r.w * 0.45;
+  if (bh_on <= 0.5 && u.fx_ctrl.x <= 0.5 && nr < floor_r) {
+    let n_out = sh.pos_r.xyz / max(nr, 0.0001);
+    sh.pos_r = vec4<f32>(n_out * floor_r, sh.pos_r.w);
+    let vn = dot(sh.vel, n_out);
+    if (vn < 0.0) {
+      sh.vel -= n_out * (1.28 * vn);
+    }
+    sh.vel *= 0.985;
+  }
+
+  var spin = (sh.flags >> 16u) & 0xFFFFu;
+  spin = (spin + u32(max(2.0, length(sh.vel) * 160.0))) & 0xFFFFu;
+  sh.flags = (sh.flags & 0xFFFFu) | (spin << 16u);
+
+  if (nr > 5.8) {
+    sh.flags = 0u;
+  }
+  shards[idx] = sh;
+}
+`;
+
+const WGSL_SHARD_RENDER = /* wgsl */`
+struct Uniforms {
+  cam_hi_alt : vec4<f32>,
+  cam_lo_r   : vec4<f32>,
+  cam_fwd    : vec4<f32>,
+  cam_right  : vec4<f32>,
+  cam_up     : vec4<f32>,
+  u_meta     : vec4<f32>,
+  sim_ctrl   : vec4<f32>,
+  shard_ctrl : vec4<f32>,
+  burst_info : vec4<f32>,
+  bh_ctrl    : vec4<f32>,
+  fx_ctrl    : vec4<f32>,
+};
+
+struct Shard {
+  pos_r : vec4<f32>,
+  vel   : vec3<f32>,
+  flags : u32,
+};
+
+@group(0) @binding(0) var<uniform> u : Uniforms;
+@group(0) @binding(4) var<storage, read> shards : array<Shard>;
+
+const Z_NEAR : f32 = 0.00005;
+
+struct SVSOut {
+  @builtin(position) pos : vec4<f32>,
+  @location(0) ray_dir : vec3<f32>,
+  @location(1) @interpolate(flat) center : vec3<f32>,
+  @location(2) @interpolate(flat) s_meta : vec4<f32>, // x=r, y=seed, z=spin_rad, w=kind
+};
+
+struct SFSOut {
+  @location(0) color : vec4<f32>,
+  @builtin(frag_depth) depth : f32,
+};
+
+@vertex
+fn vs_shard(
+  @builtin(vertex_index) vid : u32,
+  @builtin(instance_index) iid : u32
+) -> SVSOut {
+  var out : SVSOut;
+  let sh = shards[iid];
+  let kind = sh.flags & 3u;
+  if (kind == 0u) {
+    out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+    out.ray_dir = vec3<f32>(0.0, 0.0, -1.0);
+    out.center = vec3<f32>(0.0);
+    out.s_meta = vec4<f32>(0.0);
+    return out;
+  }
+
+  let ro = u.cam_hi_alt.xyz + u.cam_lo_r.xyz;
+  let rel = sh.pos_r.xyz - ro;
+  let z_view = dot(rel, u.cam_fwd.xyz);
+  if (z_view <= Z_NEAR + sh.pos_r.w * 1.5) {
+    out.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+    out.ray_dir = vec3<f32>(0.0, 0.0, -1.0);
+    out.center = vec3<f32>(0.0);
+    out.s_meta = vec4<f32>(0.0);
+    return out;
+  }
+
+  var corners = array<vec2<f32>, 6>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>( 1.0, -1.0), vec2<f32>( 1.0,  1.0),
+    vec2<f32>(-1.0, -1.0), vec2<f32>( 1.0,  1.0), vec2<f32>(-1.0,  1.0)
+  );
+  let q = corners[vid];
+  let tan_fov = u.cam_up.w;
+  let aspect  = u.cam_right.w;
+
+  let world_half = max(sh.pos_r.w * 1.45, z_view * tan_fov * 0.0022);
+  let world_pt = sh.pos_r.xyz + u.cam_right.xyz * (q.x * world_half) + u.cam_up.xyz * (q.y * world_half);
+  let wrel = world_pt - ro;
+  let wz = dot(wrel, u.cam_fwd.xyz);
+  let ndc_x = dot(wrel, u.cam_right.xyz) / (wz * aspect * tan_fov);
+  let ndc_y = dot(wrel, u.cam_up.xyz)    / (wz * tan_fov);
+  let ndc_z = clamp(Z_NEAR / wz, 0.000001, 0.999999);
+
+  out.pos = vec4<f32>(ndc_x, ndc_y, ndc_z, 1.0);
+  out.ray_dir = wrel;
+  out.center = sh.pos_r.xyz;
+  let seed = f32((sh.flags >> 2u) & 0x3FFFu);
+  let spin = (f32((sh.flags >> 16u) & 0xFFFFu) / 65535.0) * 6.2831853;
+  out.s_meta = vec4<f32>(sh.pos_r.w, seed, spin, f32(kind));
+  return out;
+}
+
+fn rot_axis(v : vec3<f32>, ax : vec3<f32>, c : f32, s : f32) -> vec3<f32> {
+  return v * c + cross(ax, v) * s + ax * (dot(ax, v) * (1.0 - c));
+}
+
+@fragment
+fn fs_shard(in : SVSOut) -> SFSOut {
+  let r = in.s_meta.x;
+  let seed = in.s_meta.y;
+  let spin = in.s_meta.z;
+  let is_berg = in.s_meta.w > 1.5;
+
+  let ro = u.cam_hi_alt.xyz + u.cam_lo_r.xyz;
+  let rd = normalize(in.ray_dir);
+  let oc = ro - in.center;
+
+  let ax = normalize(vec3<f32>(
+    sin(seed * 1.17) + 0.25,
+    cos(seed * 2.31) - 0.18,
+    sin(seed * 3.73) + 0.31
+  ));
+  let cs = cos(spin);
+  let sn = sin(-spin);
+  let loc_o = rot_axis(oc, ax, cs, sn);
+  let loc_d = rot_axis(rd, ax, cs, sn);
+
+  // Analytical faceted 8-plane convex polyhedron raycast (zero polygons!)
+  var planes = array<vec3<f32>, 4>(
+    normalize(vec3<f32>( 1.0,  0.55,  0.35)),
+    normalize(vec3<f32>(-0.45, 1.0,   0.60)),
+    normalize(vec3<f32>( 0.30,-0.65,  1.0 )),
+    normalize(vec3<f32>( 0.75, 0.70, -0.55))
+  );
+
+  var t_enter : f32 = -1e9;
+  var t_exit  : f32 =  1e9;
+  var hit_n_loc = vec3<f32>(0.0, 1.0, 0.0);
+
+  for (var i : i32 = 0; i < 4; i = i + 1) {
+    let pn = planes[i];
+    let h_lim = r * (0.72 + 0.28 * fract(seed * 0.137 + f32(i) * 0.31));
+    let denom = dot(loc_d, pn);
+    let numer = dot(loc_o, pn);
+    if (abs(denom) < 1e-5) {
+      if (abs(numer) > h_lim) { discard; }
+    } else {
+      let t1 = (-h_lim - numer) / denom;
+      let t2 = ( h_lim - numer) / denom;
+      let t_min = min(t1, t2);
+      let t_max = max(t1, t2);
+      if (t_min > t_enter) {
+        t_enter = t_min;
+        hit_n_loc = select(pn, -pn, denom > 0.0);
+      }
+      t_exit = min(t_exit, t_max);
+    }
+  }
+
+  if (t_enter > t_exit || t_exit < 0.0) { discard; }
+  let t_hit = max(t_enter, 0.0);
+  let hit_p = ro + rd * t_hit;
+
+  let n_world = normalize(rot_axis(hit_n_loc, ax, cs, -sn));
+  let sun_dir = normalize(vec3<f32>(0.68, 0.45, 0.58));
+  let ndl = max(dot(n_world, sun_dir), 0.0);
+  let fresnel = pow(1.0 - max(dot(n_world, -rd), 0.0), 3.0);
+  let half_v = normalize(sun_dir - rd);
+  let spec = pow(max(dot(n_world, half_v), 0.0), 64.0);
+
+  let is_magma = in.s_meta.w > 2.5;
+  let base_c = select(select(vec3<f32>(0.72, 0.90, 1.0), vec3<f32>(0.64, 0.84, 0.96), is_berg), vec3<f32>(0.28, 0.14, 0.10), is_magma);
+  var col = base_c * (0.18 + 0.82 * ndl)
+          + select(vec3<f32>(0.12, 0.46, 0.72) * (1.0 - ndl) * 0.32 + vec3<f32>(0.75, 0.95, 1.0) * (fresnel * 0.45 + spec * 0.85),
+                   vec3<f32>(1.85, 0.55, 0.08) * (0.55 + 0.85 * fresnel), is_magma);
+  if (u.bh_ctrl.x > 0.05 && u.bh_ctrl.y > 0.01) {
+    let rr = length(in.center);
+    let redshift = clamp((u.bh_ctrl.y * 2.8) / max(rr, 0.1), 0.0, 1.0) * u.bh_ctrl.x;
+    let red_c = mix(vec3<f32>(1.2, 0.42, 0.08), vec3<f32>(0.65, 0.04, 0.01), redshift);
+    col = mix(col, red_c, redshift * 0.9);
+  }
+  col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+  col = pow(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+
+  let z_view = dot(hit_p - ro, u.cam_fwd.xyz);
+  var out : SFSOut;
+  out.color = vec4<f32>(col, 1.0);
+  out.depth = clamp(Z_NEAR / max(z_view, Z_NEAR), 0.000001, 0.999999);
+  return out;
+}
+`;
+
+function showError(msg) {
+  document.getElementById('err-msg').textContent = msg;
+  document.getElementById('err').style.display = 'flex';
+}
+
+function formatAltitude(altRadii) {
+  const km = altRadii * 1560.0;
+  if (km >= 10.0) return km.toFixed(1) + ' km';
+  const m = km * 1000.0;
+  if (m >= 1.0) return m.toFixed(2) + ' m';
+  return (m * 100.0).toFixed(1) + ' cm';
+}
+
+var Module = {
+  onRuntimeInitialized: async function() {
+    try {
+    if (!navigator.gpu) {
+      showError('navigator.gpu is unavailable in this browser.');
+      return;
+    }
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) {
+      showError('No WebGPU adapter found.');
+      return;
+    }
+    const device = await adapter.requestDevice();
+    device.addEventListener('uncapturederror', (ev) => {
+      console.error('WebGPU uncapturederror:', ev.error);
+      showError('WebGPU Error:\n' + (ev.error ? ev.error.message : String(ev)));
+    });
+
+    const canvas = document.getElementById('gpu-canvas');
+    const ctx = canvas.getContext('webgpu');
+    const format = navigator.gpu.getPreferredCanvasFormat();
+
+    let depthTex = null;
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.25);
+      canvas.width  = Math.max(1, Math.floor(window.innerWidth  * dpr));
+      canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+      ctx.configure({ device, format, alphaMode: 'opaque' });
+      if (depthTex) depthTex.destroy();
+      depthTex = device.createTexture({
+        size: [canvas.width, canvas.height],
+        format: 'depth32float',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT
+      });
+    }
+    resize();
+    window.addEventListener('resize', resize);
+
+    Module._europa_init();
+    Module._europa_set_preset(1);
+
+    const gridPtr    = Module._europa_get_grid_ptr();
+    const poolPtr    = Module._europa_get_pool_ptr();
+    const dirtyPtr   = Module._europa_get_dirty_ptr();
+    const camPtr     = Module._europa_get_cam_ptr();
+    const cratersPtr = Module._europa_get_craters_ptr();
+    const icebergsPtr = Module._europa_get_icebergs_ptr();
+    const burstPtr = Module._europa_get_burst_ptr();
+
+    const uniformBuf = device.createBuffer({ size: 176, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const gridBuf    = device.createBuffer({ size: 4096 * 2, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const poolBuf    = device.createBuffer({ size: 2048 * 512, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const cratersBuf = device.createBuffer({ size: 32 * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const partBuf    = device.createBuffer({ size: NUM_PARTICLES * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const simBuf     = device.createBuffer({ size: 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+    const readBuf      = device.createBuffer({ size: 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const shardBuf     = device.createBuffer({ size: NUM_SHARDS * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const shardGridBuf = device.createBuffer({ size: SHARD_GRID_TOT * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    const icebergBuf   = device.createBuffer({ size: 256 * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+
+    async function compileShader(code, label) {
+      const mod = device.createShaderModule({ code, label });
+      const info = await mod.getCompilationInfo();
+      const errs = info.messages.filter(m => m.type === 'error');
+      if (errs.length > 0) {
+        const fullMsg = `${label} WGSL Error:\n` + errs.map(e => `Line ${e.lineNum}:${e.linePos} ${e.message}`).join('\n');
+        showError(fullMsg);
+        throw new Error(fullMsg);
+      }
+      return mod;
+    }
+
+    const planetMod       = await compileShader(WGSL_PLANET,        'Planet');
+    const fluidComputeMod = await compileShader(WGSL_FLUID_COMPUTE, 'FluidCompute');
+    const fluidRenderMod  = await compileShader(WGSL_FLUID_RENDER,  'FluidRender');
+    const shardComputeMod = await compileShader(WGSL_SHARD_COMPUTE, 'ShardCompute');
+    const shardRenderMod  = await compileShader(WGSL_SHARD_RENDER,  'ShardRender');
+
+    const planetPipe = await device.createRenderPipelineAsync({
+      layout: 'auto',
+      vertex:   { module: planetMod, entryPoint: 'vs_main' },
+      fragment: { module: planetMod, entryPoint: 'fs_main', targets: [{ format }] },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
+      primitive: { topology: 'triangle-list' }
+    });
+
+    const prepPipe = await device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: fluidComputeMod, entryPoint: 'cs_prep' }
+    });
+
+    const fluidComputePipe = await device.createComputePipelineAsync({
+      layout: 'auto',
+      compute: { module: fluidComputeMod, entryPoint: 'cs_water' }
+    });
+
+    const shardGridClearPipe = await device.createComputePipelineAsync({
+      layout: 'auto', compute: { module: shardComputeMod, entryPoint: 'cs_shard_grid_clear' }
+    });
+    const shardGridSplatPipe = await device.createComputePipelineAsync({
+      layout: 'auto', compute: { module: shardComputeMod, entryPoint: 'cs_shard_grid_splat' }
+    });
+    const shardComputePipe = await device.createComputePipelineAsync({
+      layout: 'auto', compute: { module: shardComputeMod, entryPoint: 'cs_shards' }
+    });
+    const shardRenderPipe = await device.createRenderPipelineAsync({
+      layout: 'auto',
+      vertex:   { module: shardRenderMod, entryPoint: 'vs_shard' },
+      fragment: { module: shardRenderMod, entryPoint: 'fs_shard', targets: [{ format }] },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
+      primitive: { topology: 'triangle-list' }
+    });
+
+    const fluidRenderPipe = await device.createRenderPipelineAsync({
+      layout: 'auto',
+      vertex:   { module: fluidRenderMod, entryPoint: 'vs_particle' },
+      fragment: {
+        module: fluidRenderMod, entryPoint: 'fs_particle',
+        targets: [{
+          format,
+          blend: {
+            color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }
+          }
+        }]
+      },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'greater' },
+      primitive: { topology: 'triangle-list' }
+    });
+
+    const planetBG = device.createBindGroup({
+      layout: planetPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuf } },
+        { binding: 1, resource: { buffer: gridBuf } },
+        { binding: 2, resource: { buffer: poolBuf } },
+        { binding: 3, resource: { buffer: cratersBuf } },
+        { binding: 5, resource: { buffer: simBuf } },
+      ]
+    });
+
+    const prepBG = device.createBindGroup({
+      layout: prepPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuf } },
+        { binding: 5, resource: { buffer: simBuf } },
+      ]
+    });
+
+    const fluidComputeBG = device.createBindGroup({
+      layout: fluidComputePipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuf } },
+        { binding: 1, resource: { buffer: gridBuf } },
+        { binding: 2, resource: { buffer: poolBuf } },
+        { binding: 3, resource: { buffer: cratersBuf } },
+        { binding: 4, resource: { buffer: partBuf } },
+        { binding: 5, resource: { buffer: simBuf } },
+      ]
+    });
+
+    const fluidRenderBG = device.createBindGroup({
+      layout: fluidRenderPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuf } },
+        { binding: 4, resource: { buffer: partBuf } },
+      ]
+    });
+
+    const shardClearBG = device.createBindGroup({
+      layout: shardGridClearPipe.getBindGroupLayout(0),
+      entries: [{ binding: 6, resource: { buffer: shardGridBuf } }]
+    });
+    const shardSplatBG = device.createBindGroup({
+      layout: shardGridSplatPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 4, resource: { buffer: shardBuf } },
+        { binding: 6, resource: { buffer: shardGridBuf } },
+      ]
+    });
+    const shardComputeBG = device.createBindGroup({
+      layout: shardComputePipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuf } },
+        { binding: 4, resource: { buffer: shardBuf } },
+        { binding: 5, resource: { buffer: simBuf } },
+        { binding: 6, resource: { buffer: shardGridBuf } },
+        { binding: 7, resource: { buffer: icebergBuf } },
+      ]
+    });
+    const shardRenderBG = device.createBindGroup({
+      layout: shardRenderPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuf } },
+        { binding: 4, resource: { buffer: shardBuf } },
+      ]
+    });
+
+    function resetSimState() {
+      device.queue.writeBuffer(partBuf, 0, new Uint32Array(NUM_PARTICLES * 8));
+      device.queue.writeBuffer(shardBuf, 0, new Uint32Array(NUM_SHARDS * 8));
+      const initSim = new ArrayBuffer(32);
+      new Int32Array(initSim, 0, 1)[0] = INIT_OCEAN_MASS;
+      new Float32Array(initSim, 4, 7).set([0.935, 1.0, 0.0, 0.0, 0.0, -1.0, 1.5]);
+      device.queue.writeBuffer(simBuf, 0, initSim);
+    }
+    resetSimState();
+
+    const keys = {};
+    let rmbDown = false, lastX = 0, lastY = 0;
+    let cursorNdcX = 0, cursorNdcY = 0;
+    let wheelDelta = 0, rotDX = 0, rotDY = 0;
+    let lastDirtySynced = 0;
+    let oceanPct = 100.0;
+    let readPending = false;
+    let clusterOn = true;
+    let shockwavePulse = 0;
+    let lastBurstSeq = 0;
+    let bhActive = false;
+    let bhStrength = 0.0;
+    let bhRs = 0.24;
+    let hawkingActive = false;
+    let hawkingProg = 0.0;
+    let hawkingFlash = 0.0;
+    let shatterFlash = 0.0;
+    let coreDestroyed = false;
+    let shatterWave = 0.0;
+    let uiHidden = false;
+
+    window.addEventListener('keydown', (e) => {
+      keys[e.code] = true;
+      if (e.code === 'Digit1') Module._europa_set_preset(1);
+      if (e.code === 'Digit2') Module._europa_set_preset(2);
+      if (e.code === 'Digit3') Module._europa_set_preset(3);
+      if (e.code === 'KeyC' && !e.repeat) { clusterOn = !clusterOn; }
+      if (e.code === 'KeyX' && !e.repeat) { shockwavePulse = 1; }
+      if (e.code === 'KeyG' && !e.repeat) {
+        Module._europa_trigger_shatter();
+        coreDestroyed = true;
+        shatterFlash = 1.0;
+        shatterWave = 0.08;
+        shockwavePulse = 1;
+      }
+      if (e.code === 'KeyU' && !e.repeat) {
+        uiHidden = !uiHidden;
+        document.getElementById('hud').style.display = uiHidden ? 'none' : 'block';
+        document.getElementById('controls').style.display = uiHidden ? 'none' : 'block';
+      }
+      if (e.code === 'KeyB' && !e.repeat) {
+        bhActive = !bhActive;
+        if (bhActive) {
+          bhRs = 0.26; hawkingActive = false; hawkingProg = 0.0; hawkingFlash = 0.0;
+          if (!coreDestroyed) {
+            Module._europa_trigger_shatter();
+            coreDestroyed = true;
+          }
+        }
+      }
+      if (e.code === 'KeyH' && !e.repeat) {
+        if (!bhActive) { bhActive = true; bhStrength = 1.0; bhRs = 0.24; }
+        hawkingActive = true;
+        hawkingProg = 0.0;
+      }
+      if (e.code === 'KeyR') {
+        Module._europa_init(); resetSimState(); oceanPct = 100.0; lastBurstSeq = 0;
+        bhActive = false; bhStrength = 0.0; bhRs = 0.24;
+        hawkingActive = false; hawkingProg = 0.0; hawkingFlash = 0.0; shatterFlash = 0.0; coreDestroyed = false; shatterWave = 0.0;
+      }
+    });
+    window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    canvas.addEventListener('mousedown', (e) => {
+      if (e.button === 2) {
+        rmbDown = true; lastX = e.clientX; lastY = e.clientY;
+      } else if (e.button === 0) {
+        const rect = canvas.getBoundingClientRect();
+        const ndcX =  ((e.clientX - rect.left) / rect.width)  * 2.0 - 1.0;
+        const ndcY = -((e.clientY - rect.top)  / rect.height) * 2.0 + 1.0;
+        const aspect = canvas.width / canvas.height;
+        Module._europa_fracture_ray(ndcX, ndcY, aspect, 0.17);
+      }
+    });
+    window.addEventListener('mouseup', (e) => { if (e.button === 2) rmbDown = false; });
+    window.addEventListener('mousemove', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      cursorNdcX =  ((e.clientX - rect.left) / rect.width)  * 2.0 - 1.0;
+      cursorNdcY = -((e.clientY - rect.top)  / rect.height) * 2.0 + 1.0;
+      if (!rmbDown) return;
+      rotDX += (e.clientX - lastX) * 0.0045;
+      rotDY -= (e.clientY - lastY) * 0.0045;
+      lastX = e.clientX; lastY = e.clientY;
+    });
+    canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      wheelDelta -= Math.sign(e.deltaY) * 0.22;
+    }, { passive: false });
+
+    const elFps    = document.getElementById('h-fps');
+    const elAlt    = document.getElementById('h-alt');
+    const elOcnPct = document.getElementById('h-ocn-pct');
+    const elMode   = document.getElementById('h-mode');
+    const elSub    = document.getElementById('h-sub');
+
+    const uniformUpload = new Float32Array(44);
+    let frames = 0, fpsTimer = performance.now(), prevT = fpsTimer;
+    const t0 = fpsTimer;
+
+    function syncDirtyBricks() {
+      let synced = 0;
+      if (Module._europa_get_grid_dirty()) {
+        device.queue.writeBuffer(gridBuf, 0, Module.HEAPU8.subarray(gridPtr, gridPtr + 4096 * 2));
+        device.queue.writeBuffer(cratersBuf, 0, Module.HEAPU8.subarray(cratersPtr, cratersPtr + 32 * 16));
+      }
+      const nDirty = Module._europa_get_dirty_count();
+      if (nDirty > 0) {
+        const dirtyView = new Uint16Array(Module.HEAPU8.buffer, dirtyPtr, nDirty);
+        for (let i = 0; i < nDirty; ++i) {
+          const id = dirtyView[i];
+          const byteOff = id * 512;
+          device.queue.writeBuffer(poolBuf, byteOff, Module.HEAPU8.subarray(poolPtr + byteOff, poolPtr + byteOff + 512));
+        }
+        device.queue.writeBuffer(cratersBuf, 0, Module.HEAPU8.subarray(cratersPtr, cratersPtr + 32 * 16));
+        synced = nDirty;
+        Module._europa_clear_dirty();
+      }
+      lastDirtySynced = synced;
+    }
+
+    function frame(now) {
+      const dt = Math.min(0.033, Math.max(0.001, (now - prevT) * 0.001));
+      prevT = now;
+
+      const fwd   = ((keys['KeyW'] ? 1 : 0) - (keys['KeyS'] ? 1 : 0)) * dt * 1.4;
+      const right = ((keys['KeyD'] ? 1 : 0) - (keys['KeyA'] ? 1 : 0)) * dt * 1.4;
+      const up    = ((keys['KeyE'] ? 1 : 0) - (keys['KeyQ'] ? 1 : 0)) * dt * 1.4;
+      const vortexOn = (keys['KeyF'] || keys['Space']) ? 1.0 : 0.0;
+
+      Module._europa_camera_input(rotDX, rotDY, fwd, right, up, wheelDelta);
+      rotDX = 0; rotDY = 0; wheelDelta = 0;
+
+      syncDirtyBricks();
+
+      const camView = new Float32Array(Module.HEAPU8.buffer, camPtr, 24);
+      uniformUpload.set(camView, 0);
+      uniformUpload[11] = (now - t0) * 0.001;
+      uniformUpload[15] = canvas.width / canvas.height;
+      uniformUpload[19] = 0.577350269;
+      uniformUpload[24] = dt;
+      uniformUpload[25] = vortexOn;
+      uniformUpload[26] = cursorNdcX;
+      uniformUpload[27] = cursorNdcY;
+
+      const curBurstSeq = Module._europa_get_burst_seq();
+      let burstActive = 0.0;
+      if (curBurstSeq !== lastBurstSeq) {
+        lastBurstSeq = curBurstSeq;
+        burstActive = 1.0;
+        const bView = new Float32Array(Module.HEAPU8.buffer, burstPtr, 4);
+        uniformUpload.set(bView, 32);
+      }
+
+      const newBergs = Math.min(256, Module._europa_get_iceberg_count());
+      if (newBergs > 0) {
+        device.queue.writeBuffer(icebergBuf, 0, Module.HEAPU8.subarray(icebergsPtr, icebergsPtr + newBergs * 16));
+        Module._europa_clear_icebergs();
+      }
+
+      uniformUpload[28] = clusterOn ? 1.0 : 0.0;
+      uniformUpload[29] = shockwavePulse ? 1.0 : 0.0;
+      uniformUpload[30] = newBergs;
+      uniformUpload[31] = burstActive;
+      shockwavePulse = 0;
+
+      if (bhActive) {
+        bhStrength = Math.min(1.0, bhStrength + dt * 1.8);
+      } else {
+        bhStrength = Math.max(0.0, bhStrength - dt * 1.8);
+      }
+      if (hawkingActive) {
+        hawkingProg = Math.min(1.0, hawkingProg + dt * 0.22);
+        bhRs = Math.max(0.012, 0.24 * Math.pow(1.0 - hawkingProg, 0.65));
+        hawkingFlash = Math.pow(hawkingProg, 2.2);
+        if (hawkingProg >= 1.0) {
+          hawkingActive = false;
+          bhActive = false;
+          bhStrength = 0.0;
+          hawkingFlash = 1.0;
+        }
+      } else {
+        hawkingFlash = Math.max(0.0, hawkingFlash - dt * 1.2);
+      }
+      shatterFlash = Math.max(0.0, shatterFlash - dt * 0.85);
+
+      if (shatterWave > 0.0) {
+        shatterWave += dt * 1.9;
+        if (shatterWave > 3.0) shatterWave = 0.0;
+      }
+      uniformUpload[36] = bhStrength;
+      uniformUpload[37] = bhRs;
+      uniformUpload[38] = hawkingFlash;
+      uniformUpload[39] = shatterFlash;
+      uniformUpload[40] = coreDestroyed ? 1.0 : 0.0;
+      uniformUpload[41] = shatterWave;
+      uniformUpload[42] = (now - t0) * 0.001;
+      uniformUpload[43] = 0.0;
+
+      device.queue.writeBuffer(uniformBuf, 0, uniformUpload);
+
+      const enc = device.createCommandEncoder();
+
+      // 1. Prep Pass: R^3 volume law & vortex focus
+      const ppass = enc.beginComputePass();
+      ppass.setPipeline(prepPipe);
+      ppass.setBindGroup(0, prepBG);
+      ppass.dispatchWorkgroups(1);
+      ppass.end();
+
+      // 2. Fluid Compute Pass (workgroup-reduced mass reservoir)
+      const cpass = enc.beginComputePass();
+      cpass.setPipeline(fluidComputePipe);
+      cpass.setBindGroup(0, fluidComputeBG);
+      cpass.dispatchWorkgroups(NUM_PARTICLES / 128);
+      cpass.end();
+
+      // 2b. Shards Particle-Mesh Grid Clear -> Splat -> Boids/Gravity Compute
+      const sgclear = enc.beginComputePass();
+      sgclear.setPipeline(shardGridClearPipe);
+      sgclear.setBindGroup(0, shardClearBG);
+      sgclear.dispatchWorkgroups(SHARD_GRID_TOT / 128);
+      sgclear.end();
+
+      const sgsplat = enc.beginComputePass();
+      sgsplat.setPipeline(shardGridSplatPipe);
+      sgsplat.setBindGroup(0, shardSplatBG);
+      sgsplat.dispatchWorkgroups(NUM_SHARDS / 128);
+      sgsplat.end();
+
+      const spass = enc.beginComputePass();
+      spass.setPipeline(shardComputePipe);
+      spass.setBindGroup(0, shardComputeBG);
+      spass.dispatchWorkgroups(NUM_SHARDS / 128);
+      spass.end();
+
+      // 3. Render Pass
+      const rpass = enc.beginRenderPass({
+        colorAttachments: [{
+          view: ctx.getCurrentTexture().createView(),
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearValue: { r: 0.005, g: 0.01, b: 0.025, a: 1.0 }
+        }],
+        depthStencilAttachment: {
+          view: depthTex.createView(),
+          depthClearValue: 0.0,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'store'
+        }
+      });
+      rpass.setPipeline(planetPipe);
+      rpass.setBindGroup(0, planetBG);
+      rpass.draw(3);
+
+      rpass.setPipeline(shardRenderPipe);
+      rpass.setBindGroup(0, shardRenderBG);
+      rpass.draw(6, NUM_SHARDS);
+
+      rpass.setPipeline(fluidRenderPipe);
+      rpass.setBindGroup(0, fluidRenderBG);
+      rpass.draw(6, NUM_PARTICLES);
+      rpass.end();
+
+      let doReadback = false;
+      if (!readPending && now - fpsTimer >= 250) {
+        enc.copyBufferToBuffer(simBuf, 0, readBuf, 0, 32);
+        doReadback = true;
+      }
+
+      device.queue.submit([enc.finish()]);
+
+      if (doReadback) {
+        readPending = true;
+        readBuf.mapAsync(GPUMapMode.READ).then(() => {
+          const dv = new DataView(readBuf.getMappedRange());
+          const mass = dv.getInt32(0, true);
+          oceanPct = Math.max(0.0, (mass / INIT_OCEAN_MASS) * 100.0);
+          readBuf.unmap();
+          readPending = false;
+        }).catch(() => { readPending = false; });
+      }
+
+      frames++;
+      if (now - fpsTimer >= 250) {
+        elFps.textContent    = Math.round(frames * 1000 / (now - fpsTimer));
+        elAlt.textContent    = formatAltitude(camView[3]);
+        elOcnPct.textContent = Math.round(oceanPct) + '%';
+        if (hawkingActive) {
+          elMode.textContent = 'HAWKING EVAPORATION';
+          elSub.style.display = 'block';
+          elSub.textContent = 'TIME SCALE: 10^44x  |  T_H -> 10^12 K';
+        } else if (bhActive) {
+          elMode.textContent = 'BLACK HOLE CORE';
+          elSub.style.display = 'block';
+          elSub.textContent = 'RELATIVISTIC LENSING  |  DOPPLER BEAMING';
+        } else if (coreDestroyed) {
+          elMode.textContent = 'EUROPA // 5 EXATONS';
+          elSub.style.display = 'none';
+        } else {
+          elMode.textContent = 'EUROPA';
+          elSub.style.display = 'none';
+        }
+        frames = 0;
+        fpsTimer = now;
+      }
+      requestAnimationFrame(frame);
+    }
+
+    syncDirtyBricks();
+    requestAnimationFrame(frame);
+    } catch (err) {
+      console.error(err);
+      showError('Runtime Error:\n' + (err && err.stack ? err.stack : String(err)));
+    }
+  }
+};
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>
